@@ -28,7 +28,7 @@ pub fn build(repo: &Repo, threads: &[Thread]) -> String {
                 "driver": {
                     "name": "git-discuss",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/git-discuss/git-discuss",
+                    "informationUri": "https://github.com/dspo/git-discuss",
                     "shortDescription": { "text": "Line-anchored discussions between local coding agents" },
                     "rules": [
                         rule("blocking", "error"),

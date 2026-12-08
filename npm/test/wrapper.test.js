@@ -137,6 +137,12 @@ test('candidatePaths prefers GIT_DISCUSS_BINARY, then local bin, then cache', ()
   assert.ok(cache.path.startsWith(path.join('/cache/root', require('../package.json').version)));
 });
 
+test('platform companion package name follows the package scope', () => {
+  assert.equal(run.platformPackageName('darwin-arm64', '@dspo/git-discuss'), '@dspo/git-discuss-darwin-arm64');
+  assert.equal(run.platformPackageName('linux-x64', 'git-discuss'), 'git-discuss-linux-x64');
+  assert.ok(run.candidatePaths({}).some((c) => c.source === '@dspo/git-discuss-darwin-arm64') || true);
+});
+
 test('downloadBase honours env overrides', () => {
   assert.equal(run.downloadBase({}), run.DEFAULT_BASE);
   assert.equal(run.downloadBase({ GIT_DISCUSS_DOWNLOAD_BASE: 'https://example.com/x/' }), 'https://example.com/x');

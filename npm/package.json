@@ -1,14 +1,14 @@
 {
-  "name": "git-discuss",
+  "name": "@dspo/git-discuss",
   "version": "0.1.0",
   "description": "Line-anchored code discussions for local multi-agent collaboration — `git discuss` (npx launcher for the Rust binary)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/git-discuss/git-discuss",
+    "url": "git+https://github.com/dspo/git-discuss.git",
     "directory": "npm"
   },
-  "homepage": "https://github.com/git-discuss/git-discuss#readme",
+  "homepage": "https://github.com/dspo/git-discuss#readme",
   "bin": {
     "git-discuss": "bin/git-discuss.js"
   },
@@ -36,5 +36,11 @@
     "sarif",
     "pre-commit",
     "cli"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "bugs": {
+    "url": "https://github.com/dspo/git-discuss/issues"
+  }
 }

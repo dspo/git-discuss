@@ -2,7 +2,7 @@
 
 > 面向本地多 Agent 协同的行内代码讨论协议 —— 让 Coder / Security / Architect 等 Agent 在**未提交的代码行**上展开「批注 → 辩论 → 达成一致」，并在 `git commit` / `git merge` 时充当门禁。
 
-`git-discuss` 是一个单文件 Rust 二进制（放进 `$PATH` 即成为原生子命令 `git discuss`），另提供 `npx git-discuss` 包装给 Node 团队零配置接入。
+`git-discuss` 是一个单文件 Rust 二进制（放进 `$PATH` 即成为原生子命令 `git discuss`），另提供 `npx @dspo/git-discuss` 包装给 Node 团队零配置接入。
 
 ```
 $ git discuss add src/pay.rs:18 --agent security --severity blocking --body "禁止硬编码 Stripe 密钥，请改用环境变量读取。"
@@ -35,9 +35,12 @@ $ git commit -m "feat: pay"
 
 ### 方式一：npm / npx（零配置）
 
+npm 上的无 scope 名 `git-discuss` 已被另一个项目占用，因此发布为 scope 包 `@dspo/git-discuss`；装进项目后可执行文件名仍是 `git-discuss`，`git discuss` 子命令不受影响。
+
 ```bash
-npx git-discuss init                       # 首次运行自动下载对应平台的二进制并缓存
-npx git-discuss add src/pay.rs:18 --agent security --severity blocking --body "..."
+npx @dspo/git-discuss init                 # 首次运行自动下载对应平台的二进制并缓存
+npx @dspo/git-discuss add src/pay.rs:18 --agent security --severity blocking --body "..."
+npm i -D @dspo/git-discuss                 # 或作为 devDependency：node_modules/.bin/git-discuss
 ```
 
 包装器会按顺序查找原生二进制：`$GIT_DISCUSS_BINARY` → 平台包 `@git-discuss/<os>-<cpu>` → 仓库内 `npm/bin` 或 `target/release` → 缓存目录 → 从 GitHub Releases 下载（校验 sha256 后原子写入缓存）。详见 [npm/README.md](npm/README.md)。
@@ -45,13 +48,13 @@ npx git-discuss add src/pay.rs:18 --agent security --severity blocking --body ".
 ### 方式二：Cargo
 
 ```bash
-cargo install --git https://github.com/git-discuss/git-discuss   # 发布后也可 cargo install git-discuss
+cargo install --git https://github.com/dspo/git-discuss   # 发布到 crates.io 后也可 cargo install git-discuss
 ```
 
 ### 方式三：从源码
 
 ```bash
-git clone https://github.com/git-discuss/git-discuss && cd git-discuss
+git clone https://github.com/dspo/git-discuss && cd git-discuss
 cargo build --release
 ln -s "$PWD/target/release/git-discuss" /usr/local/bin/git-discuss   # 之后即可 `git discuss ...`
 ```
@@ -312,7 +315,7 @@ repo/
 git -C ../wt-auth discuss status --json                                   # 看 wt-auth 的看板
 git -C ../wt-auth discuss add src/login.rs:12 --agent security --severity blocking --body "…"
 git -C ../wt-order discuss list --awaiting-reply-from coder --json
-npx git-discuss -C /abs/path/to/wt-ui list --json                         # 不经 git 直接调用时
+npx @dspo/git-discuss -C /abs/path/to/wt-ui list --json                    # 不经 git 直接调用时
 git discuss gate --mode merge --source ../wt-auth                          # 唯一的跨 worktree 命令：在目标 worktree（如主干）里检查来源 worktree
 ```
 
@@ -364,6 +367,14 @@ scripts/               # copy-binary · sync-version · build-release
 ```
 
 依赖保持精简：`clap` `serde` `serde_json` `similar` `sha1` `unicode-width`。
+
+### 发布（CI / Release）
+
+仓库托管在 `https://github.com/dspo/git-discuss`，npm 包名为 scope 包 `@dspo/git-discuss`（无 scope 的 `git-discuss` 已被另一个项目占用；装进项目后可执行文件名仍是 `git-discuss`）。
+
+- `.github/workflows/ci.yml`：每次 push / PR，在 6 个原生 runner（Linux x64/arm64、macOS x64/arm64、Windows x64/arm64）上 `cargo check` 全部目标；类 Unix runner 跑完整 `npm test`，Windows 跑单测 + npx 启动器测试。
+- `.github/workflows/release.yml`：推送 `v<version>` tag（须与 `Cargo.toml` 一致）→ 8 个原生 runner 构建制品（Linux 经 `cargo zigbuild`，glibc 以 2.17 为基线、musl 静态）→ `scripts/smoke-release.mjs` 用启动器自己的 tar 解包器校验 `.sha256` 并执行 `--version` → **先**创建 GitHub Release 上传 `dist/*`（`npx` 首跑要下载它们）→ **再** `npm publish --access public --provenance` → 最后用真实 `npx @dspo/git-discuss@<ver>` 做首跑检查。
+- 一次性准备：在 npm 创建 `dspo` 组织以获得 `@dspo` scope，创建 automation token 并配置为仓库 secret `NPM_TOKEN`；本地手工发布等价于 `scripts/build-release.sh <targets…>` → `gh release create v<ver> dist/*` → `cd npm && npm publish --access public`。
 
 ### 测试覆盖的场景
 

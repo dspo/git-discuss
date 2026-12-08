@@ -46,6 +46,8 @@ for target in "${targets[@]}"; do
   archive="dist/git-discuss-$target.tar.gz"
   tar czf "$archive" -C "$staging" "git-discuss$ext"
   rm -rf "$staging"
-  (cd dist && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
+  base="$(basename "$archive")"
+  if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi
+  (cd dist && "${sum[@]}" "$base" > "$base.sha256")
   echo "    $archive  ($(du -h "$archive" | cut -f1))  v$version"
 done

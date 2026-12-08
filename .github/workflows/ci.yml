@@ -1,0 +1,68 @@
+# Continuous verification across the supported platforms.
+#
+# Every push/PR: cross-compile `cargo check` for all eight targets is covered by the release
+# matrix; here the natively runnable targets also run the test suites:
+#   full = cargo unit + integration (needs sh hooks + /dev/null) + npx launcher tests
+#   unit = cargo unit tests + npx launcher tests (Windows: the integration harness is POSIX-only)
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: ${{ matrix.target }} (${{ matrix.full && 'full' || 'unit' }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  full: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, full: true }
+          - { os: macos-14,         target: aarch64-apple-darwin,      full: true }
+          - { os: macos-13,         target: x86_64-apple-darwin,       full: true }
+          - { os: windows-2022,     target: x86_64-pc-windows-msvc,    full: false }
+          - { os: windows-11-arm,   target: aarch64-pc-windows-msvc,   full: false }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # the code must compile for every target we ship, regardless of where we run
+      - name: cargo check (${{ matrix.target }})
+        run: cargo check --target ${{ matrix.target }}
+
+      - name: fmt + clippy
+        if: matrix.full
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Test (unit + integration + npx launcher)
+        if: matrix.full
+        run: npm test
+
+      - name: Test (unit + npx launcher)
+        if: ${{ !matrix.full }}
+        shell: bash
+        run: |
+          cargo test --bin git-discuss
+          node --test npm/test/wrapper.test.js

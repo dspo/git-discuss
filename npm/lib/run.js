@@ -20,7 +20,7 @@ const { cachedBinaryPath } = require('./cache');
 const { downloadBinary } = require('./download');
 
 const pkg = require('../package.json');
-const DEFAULT_BASE = 'https://github.com/git-discuss/git-discuss/releases/download';
+const DEFAULT_BASE = 'https://github.com/dspo/git-discuss/releases/download';
 
 function isExecutableFile(p) {
   try {
@@ -29,6 +29,15 @@ function isExecutableFile(p) {
   } catch {
     return false;
   }
+}
+
+/** Name of the per-platform companion package: `@dspo/git-discuss` → `@dspo/git-discuss-darwin-arm64`. */
+function platformPackageName(key, name = pkg.name) {
+  if (name.startsWith('@')) {
+    const [scope, base] = name.split('/');
+    return `${scope}/${base}-${key}`;
+  }
+  return `${name}-${key}`;
 }
 
 /** All places the binary may already be, in priority order. */
@@ -40,8 +49,9 @@ function candidatePaths(env = process.env) {
   if (env.GIT_DISCUSS_BINARY) {
     list.push({ path: env.GIT_DISCUSS_BINARY, source: 'GIT_DISCUSS_BINARY' });
   }
+  const platformPkg = platformPackageName(key);
   try {
-    list.push({ path: require.resolve(`@git-discuss/${key}/${bin}`), source: `@git-discuss/${key}` });
+    list.push({ path: require.resolve(`${platformPkg}/${bin}`), source: platformPkg });
   } catch {
     // not installed — fine
   }
@@ -96,4 +106,4 @@ async function main(argv, opts = {}) {
   process.exit(result.status == null ? 1 : result.status);
 }
 
-module.exports = { main, ensureBinary, candidatePaths, downloadBase, DEFAULT_BASE };
+module.exports = { main, ensureBinary, candidatePaths, downloadBase, platformPackageName, DEFAULT_BASE };

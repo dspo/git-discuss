@@ -1,0 +1,138 @@
+# Release pipeline: tag `v<version>` → build the eight native artifacts → smoke-test them →
+# publish the GitHub Release (assets first, because the npx launcher downloads them on first
+# run) → publish the launcher package to npm.
+#
+# One-time setup:
+#   * npm: create the `dspo` org (for the @dspo scope) and an automation token; add it as the
+#     repository secret NPM_TOKEN.
+#   * The tag must equal the Cargo.toml version (checked below); `node scripts/sync-version.js`
+#     keeps npm/package.json in step.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create the GitHub Release
+  id-token: write   # npm provenance
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14,       target: aarch64-apple-darwin,      smoke: true }
+          - { os: macos-13,       target: x86_64-apple-darwin,       smoke: true }
+          - { os: ubuntu-24.04,   target: x86_64-unknown-linux-gnu,  smoke: true,  zig: true }
+          - { os: ubuntu-24.04,   target: x86_64-unknown-linux-musl, smoke: true,  zig: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, smoke: true, zig: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, smoke: true, zig: true }
+          - { os: windows-2022,   target: x86_64-pc-windows-msvc,    smoke: true }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc,   smoke: true }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Linux: `cargo zigbuild` links against a glibc 2.17 baseline (old distros keep working)
+      # and produces static musl builds; the script picks it up automatically when present.
+      - uses: mlugg/setup-zig@v1
+        if: matrix.zig
+      - uses: taiki-e/install-action@cargo-zigbuild
+        if: matrix.zig
+
+      - name: "Sanity: tag matches Cargo.toml version"
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          test "${GITHUB_REF_NAME}" = "v${v}" || { echo "tag ${GITHUB_REF_NAME} ≠ Cargo.toml v${v}"; exit 1; }
+
+      - name: Build artifact (dist/git-discuss-<target>.tar.gz + .sha256)
+        shell: bash
+        run: scripts/build-release.sh ${{ matrix.target }}
+
+      # The tarball must be consumable by the launcher: checksum, archive layout, executable, version.
+      - name: Smoke-test the artifact
+        if: matrix.smoke
+        shell: bash
+        run: node scripts/smoke-release.mjs "dist/git-discuss-${{ matrix.target }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: GitHub Release + npm
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all eight artifacts are present
+        run: |
+          ls -la dist
+          for t in aarch64-apple-darwin x86_64-apple-darwin \
+                   x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+                   x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+                   x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+            test -f "dist/git-discuss-$t.tar.gz" && test -f "dist/git-discuss-$t.tar.gz.sha256" \
+              || { echo "missing artifact for $t"; exit 1; }
+          done
+
+      # Assets first: `npx @dspo/git-discuss` downloads them on first run.
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Native binaries for \`npx @dspo/git-discuss\` — see README for install and usage." dist/*
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Publish launcher to npm (scoped package → --access public)
+        if: startsWith(github.ref, 'refs/tags/')
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance
+
+      - name: First-run check through the real launcher
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          GIT_DISCUSS_CACHE_DIR="$(mktemp -d)" npx --yes "@dspo/git-discuss@$v" --version
