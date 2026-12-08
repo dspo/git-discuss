@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::anchor::{blob_sha1, lines_of};
-use crate::commands::{commit_event, load_state, read_code, Ctx};
+use crate::commands::{commit_event, load_state, Ctx};
 use crate::error::{Error, Result};
 use crate::git;
 use crate::id::{new_id, new_thread_id};
@@ -86,13 +86,6 @@ pub fn add(ctx: &Ctx, target: &str, agent: &str, severity: Severity, body: &str)
         .ok_or_else(|| Error::new("thread vanished after creation"))?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&t.to_json())?);
-        return Ok(0);
-    }
-    if ctx.markdown {
-        print!(
-            "{}",
-            crate::markdown::thread_md(t, read_code(&ctx.repo, t).as_deref(), 0)
-        );
         return Ok(0);
     }
     let file_state = if ctx.repo.standalone {
@@ -307,16 +300,6 @@ fn finish(
         .ok_or_else(|| Error::new("thread vanished"))?;
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&t.to_json())?);
-        return Ok(0);
-    }
-    if ctx.markdown {
-        print!(
-            "{}",
-            crate::markdown::thread_md(t, read_code(&ctx.repo, t).as_deref(), 0)
-        );
-        if verb == "reply" && t.status == Status::Outdated {
-            println!("_Note: this thread is OUTDATED; the reply is kept as a footnote and does not reopen it._");
-        }
         return Ok(0);
     }
     let msg = match verb {

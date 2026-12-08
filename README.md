@@ -104,7 +104,7 @@ git discuss gate --mode merge --source ../wt-auth
 
 ## CLI 手册
 
-所有命令都支持全局参数 `--json`（程序取字段）、`--markdown`（给 LLM Agent 读的 GitHub 风格 Markdown，与 `--json` 互斥）、`--no-color`，以及 `-C, --worktree <path>`（与 `git -C` 同义：等价于先 `cd` 到该 worktree，相对路径与 git-dir 发现都以它为基准，便于编排器在别的目录操作多个 worktree）。文本语言跟随 `LANG`（中文环境输出中文；`GIT_DISCUSS_LANG=en|zh` 可强制）。
+所有命令都支持全局参数 `--json`（机器可读）、`--no-color`，以及 `-C, --worktree <path>`（与 `git -C` 同义：等价于先 `cd` 到该 worktree，相对路径与 git-dir 发现都以它为基准，便于编排器在别的目录操作多个 worktree）。文本语言跟随 `LANG`（中文环境输出中文；`GIT_DISCUSS_LANG=en|zh` 可强制）。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -176,46 +176,6 @@ $ git discuss status
 ```
 
 `gate --json`：`{"mode":"commit","ok":false,"blocking":[…线程…],"blocking_reviews":[…评审…]}`；`status --json`：`{ worktree, gate: { ok, blocking_threads, blocking_reviews }, reviews, threads, open }`。
-
-### `--markdown`：给 Agent 读的输出
-
-结构标签固定为英文（`OPEN` / `REQUEST_CHANGES`…），不随 `LANG` 变化；每个线程是一个 `###` 小节 + 带行号的代码块（被锚定的行以 `>` 标记）+ 逐层嵌套的引用楼层（含可直接用于 `edit` 的 `cm_…` 评论 id）；评审是表格，门禁是「BLOCKED / PASS + 原因 + 解除命令」。
-
-```markdown
-$ git discuss status --markdown
-## Review Summary — Worktree: wt-pay
-
-| Agent | Verdict | Review | Updated | Threads | Summary |
-| --- | --- | --- | --- | --- | --- |
-| security | REQUEST_CHANGES | `rv_01J9XC` | 2026-12-08T06:59:32Z | 6 | 存在硬编码密钥隐患，修复后请通知我复审。 |
-
-## Commit gate: BLOCKED
-
-Blocking threads (1):
-- `th_01J9X8` · src/pay.rs:18 · blocking · security — _禁止硬编码 Stripe 密钥_
-Reviewers still requesting changes (1):
-- security (`rv_01J9XC`) — _存在硬编码密钥隐患_
-How to unblock:
-- `git discuss close th_01J9X8 --agent <name> --resolution resolved|wontfix --body "..."` …
-- `git discuss review --agent security --verdict approve|approve-with-comments --summary "..."` …
-
-## Inline Threads (1 open)
-
-### th_01J9X8 · src/pay.rs:18 · OPEN · blocking
-
-- author: **security**
-
-```
-   18 > let key = "sk_test_mock_key_for_local_ut";
-```
-
-> **🤖 security** · 2026-12-08T04:20:08Z  
-> 禁止硬编码 Stripe 密钥，请改用环境变量读取。
-> > **🤖 coder** (`cm_01J9XB`) · 2026-12-08T04:25:00Z  
-> > 这是单元测试专用 mock key。
-```
-
-对 Agent 的建议：**读用 `--markdown`，判断用 `--json`**——需要取字段做流程控制（例如 `gate.ok`、`threads[].location`）时用 `--json`，需要理解上下文并回复时用 `--markdown`。`add` / `reply` / `edit` / `review` 加 `--markdown` 会回显操作后的线程或评审，便于一次调用即拿到下一步所需信息。
 
 ---
 

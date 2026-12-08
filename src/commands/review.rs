@@ -65,40 +65,6 @@ pub fn run(
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
     }
-    if ctx.markdown {
-        let associated_threads: Vec<&crate::model::Thread> = associated
-            .iter()
-            .filter_map(|id| state.threads.get(id))
-            .collect();
-        let others: Vec<&crate::model::Review> = state
-            .threads
-            .reviews
-            .iter()
-            .filter(|x| x.agent == r.agent && x.id != r.id)
-            .collect();
-        let mut out = crate::markdown::review_md(
-            r,
-            state.threads.superseded_by(r),
-            &associated_threads,
-            &others,
-        );
-        if blocking_now {
-            let blocking: Vec<String> = state
-                .threads
-                .blocking_reviews()
-                .iter()
-                .map(|b| b.agent.clone())
-                .collect();
-            out.push_str(&format!(
-                "**Gate still blocked** by request-changes from: {}.\n",
-                blocking.join(", ")
-            ));
-        } else {
-            out.push_str("**Gate**: no reviewer is requesting changes.\n");
-        }
-        print!("{out}");
-        return Ok(0);
-    }
     let n = associated.len();
     println!(
         "{}",

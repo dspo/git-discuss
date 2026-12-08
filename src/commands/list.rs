@@ -50,29 +50,6 @@ pub fn run(
         );
         return Ok(0);
     }
-    if ctx.markdown {
-        let mut out = String::new();
-        if !standing.is_empty() {
-            out.push_str(&crate::markdown::reviews_table(&name, &standing));
-        }
-        let open = selected.iter().filter(|t| t.status == Status::Open).count();
-        out.push_str(&format!(
-            "## Inline Threads ({open} open, {} total)\n\n",
-            selected.len()
-        ));
-        if selected.is_empty() {
-            out.push_str("_No threads._\n");
-        }
-        for t in &selected {
-            out.push_str(&crate::markdown::thread_md(
-                t,
-                read_code(&ctx.repo, t).as_deref(),
-                0,
-            ));
-        }
-        print!("{out}");
-        return Ok(0);
-    }
 
     // Sign-off matrix header whenever any agent has published a review.
     if !standing.is_empty() {

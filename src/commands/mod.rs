@@ -29,7 +29,6 @@ pub struct Ctx<'a> {
     pub store: Store,
     pub lang: &'a Lang,
     pub json: bool,
-    pub markdown: bool,
     pub color: bool,
 }
 
@@ -85,7 +84,6 @@ pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> 
         store,
         lang,
         json: cli.json,
-        markdown: cli.markdown,
         color,
     };
     match &cli.command {
