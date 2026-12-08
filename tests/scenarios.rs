@@ -1773,3 +1773,107 @@ fn merge_gate_against_the_current_worktree_does_not_deadlock() {
         );
     }
 }
+
+#[test]
+fn worktree_can_be_selected_with_c() {
+    let repo = TestRepo::new("worktree-c");
+    repo.gd_ok(&["init"]);
+    let base = repo.dir.parent().unwrap().to_path_buf();
+    let auth = base.join("wt-auth");
+    repo.git_ok(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/auth",
+        auth.to_str().unwrap(),
+    ]);
+    std::fs::create_dir_all(auth.join("src")).unwrap();
+    std::fs::write(auth.join("src/login.rs"), "pub fn login() {}\n").unwrap();
+
+    // `git -C <worktree> discuss …` from an unrelated cwd
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let run_in = |cwd: &std::path::Path, program: &str, args: &[&str]| {
+        let mut c = std::process::Command::new(program);
+        c.args(args)
+            .current_dir(cwd)
+            .env("GIT_DISCUSS_LANG", "en")
+            .env("NO_COLOR", "1");
+        c.output().unwrap()
+    };
+    let o = run_in(
+        &elsewhere,
+        "git",
+        &[
+            "-C",
+            auth.to_str().unwrap(),
+            "discuss",
+            "add",
+            "src/login.rs:1",
+            "--agent",
+            "sec",
+            "--severity",
+            "blocking",
+            "--body",
+            "hash passwords",
+        ],
+    );
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("on src/login.rs:1 (untracked)"),
+        "{}",
+        stdout(&o)
+    );
+    // the bare binary (and therefore `npx git-discuss -C …`) accepts the same flag
+    let o = run_in(
+        &elsewhere,
+        BIN,
+        &[
+            "-C",
+            auth.to_str().unwrap(),
+            "add",
+            "src/login.rs:1",
+            "--agent",
+            "arch",
+            "--body",
+            "docs",
+        ],
+    );
+    assert!(o.status.success(), "{}", both(&o));
+    let o = run_in(
+        &elsewhere,
+        BIN,
+        &["-C", auth.to_str().unwrap(), "status", "--json"],
+    );
+    let v = parse_json(&o);
+    assert_eq!(v["worktree"], "wt-auth");
+    assert_eq!(v["gate"]["blocking_threads"].as_array().unwrap().len(), 1);
+    // the main worktree is untouched, and `-C .` from inside a worktree is a no-op
+    assert_eq!(repo.json(&["list"])["total"], 0);
+    let o = run_in(&auth, BIN, &["-C", ".", "list", "--json"]);
+    assert_eq!(parse_json(&o)["total"], 2);
+    // the merge gate is the one cross-worktree command: it lives in the *target* worktree
+    let o = run_in(
+        &repo.dir,
+        BIN,
+        &[
+            "-C",
+            repo.dir.to_str().unwrap(),
+            "gate",
+            "--mode",
+            "merge",
+            "--source",
+            "feat/auth",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    // a bogus directory fails clearly
+    let o = run_in(
+        &elsewhere,
+        BIN,
+        &["-C", base.join("nope").to_str().unwrap(), "list"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("-C"), "{}", stderr(&o));
+}

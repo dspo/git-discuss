@@ -25,6 +25,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// Run as if started in this worktree directory (same semantics as `git -C`)
+    #[arg(short = 'C', long = "worktree", global = true, value_name = "PATH")]
+    pub worktree: Option<PathBuf>,
+
     /// Override git-dir discovery (for tools and tests)
     #[arg(long, global = true, value_name = "PATH", hide = true)]
     pub git_dir: Option<PathBuf>,

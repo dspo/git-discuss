@@ -30,6 +30,14 @@ use clap::Parser;
 
 fn main() {
     let cli = cli::Cli::parse();
+    // `-C <dir>` / `git -C <dir> discuss …`: behave exactly as if started inside that worktree,
+    // so relative paths and git-dir discovery resolve against it.
+    if let Some(dir) = &cli.worktree {
+        if let Err(e) = std::env::set_current_dir(dir) {
+            eprintln!("git-discuss: -C {}: {e}", dir.display());
+            std::process::exit(2);
+        }
+    }
     let lang = lang::Lang::detect();
     let color = !cli.no_color
         && !cli.json

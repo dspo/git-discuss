@@ -101,7 +101,7 @@ git discuss gate --mode merge --source ../wt-auth
 
 ## CLI 手册
 
-所有命令都支持全局参数 `--json`（机器可读）、`--no-color`。文本语言跟随 `LANG`（中文环境输出中文；`GIT_DISCUSS_LANG=en|zh` 可强制）。
+所有命令都支持全局参数 `--json`（机器可读）、`--no-color`，以及 `-C, --worktree <path>`（与 `git -C` 同义：等价于先 `cd` 到该 worktree，相对路径与 git-dir 发现都以它为基准，便于编排器在别的目录操作多个 worktree）。文本语言跟随 `LANG`（中文环境输出中文；`GIT_DISCUSS_LANG=en|zh` 可强制）。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -283,6 +283,16 @@ repo/
 ```
 
 在 `wt-auth` 里的争论不会阻塞 `wt-order` 的提交；`git merge --no-ff feat/auth` 时才会检查 `wt-auth` 的遗留线程；`git worktree remove wt-auth` 后记录全部消失。
+
+讨论空间跟着**当前目录**所在的 worktree 走。在别的目录操作某个 worktree 时用 `git -C`（或二进制自带的 `-C`）：
+
+```bash
+git -C ../wt-auth discuss status --json                                   # 看 wt-auth 的看板
+git -C ../wt-auth discuss add src/login.rs:12 --agent security --severity blocking --body "…"
+git -C ../wt-order discuss list --awaiting-reply-from coder --json
+npx git-discuss -C /abs/path/to/wt-ui list --json                         # 不经 git 直接调用时
+git discuss gate --mode merge --source ../wt-auth                          # 唯一的跨 worktree 命令：在目标 worktree（如主干）里检查来源 worktree
+```
 
 ### IDE / 编辑器：SARIF 预览
 
