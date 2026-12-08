@@ -1,0 +1,40 @@
+{
+  "name": "git-discuss",
+  "version": "0.1.0",
+  "description": "Line-anchored code discussions for local multi-agent collaboration — `git discuss` (npx launcher for the Rust binary)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/git-discuss/git-discuss",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/git-discuss/git-discuss#readme",
+  "bin": {
+    "git-discuss": "bin/git-discuss.js"
+  },
+  "files": [
+    "bin/git-discuss.js",
+    "lib/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "keywords": [
+    "git",
+    "code-review",
+    "agent",
+    "sarif",
+    "pre-commit",
+    "cli"
+  ]
+}

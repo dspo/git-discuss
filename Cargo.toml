@@ -1,0 +1,33 @@
+[package]
+name = "git-discuss"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Line-anchored code discussion protocol for local multi-agent collaboration (`git discuss`)"
+license = "MIT"
+repository = "https://github.com/git-discuss/git-discuss"
+readme = "README.md"
+keywords = ["git", "code-review", "agent", "sarif", "collaboration"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "git-discuss"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+similar = "2"
+sha1 = "0.10"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,17 @@
+{
+  "name": "git-discuss-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Development workspace for git-discuss: cargo build + npm launcher packaging",
+  "scripts": {
+    "build": "node scripts/sync-version.js && cargo build --release && node scripts/copy-binary.js",
+    "test": "cargo test && node --test npm/test/wrapper.test.js",
+    "test:rust": "cargo test",
+    "test:js": "node --test npm/test/wrapper.test.js",
+    "pack": "npm run build && npm pack ./npm --pack-destination dist",
+    "release": "bash scripts/build-release.sh"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

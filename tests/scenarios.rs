@@ -1,0 +1,981 @@
+//! End-to-end scenarios from the design document, driven through the real binary and real git.
+
+mod common;
+
+use common::*;
+use serde_json::Value;
+
+const PAY_RS: &str = "use std::env;\n\npub fn pay() -> String {\n    let key = \"sk_test_mock_key_for_local_ut\";\n    key.to_string()\n}\n";
+
+fn write_lines(repo: &TestRepo, n: usize) {
+    let text: String = (1..=n).map(|i| format!("line {i}\n")).collect();
+    repo.write("src/big.rs", &text);
+}
+
+// ───────────────────────────── Scenario 1: Commit Gate ─────────────────────────────
+
+#[test]
+fn scenario_1_debate_then_close_lifts_the_gate() {
+    let repo = TestRepo::new("gate-debate");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+
+    // 1. Security agent flags line 4 of an untracked file.
+    let out = repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "禁止硬编码 Stripe 密钥，请改用环境变量读取。",
+    ]);
+    assert!(out.contains("Created thread [th_"), "{out}");
+    assert!(out.contains("on src/pay.rs:4 (untracked)"), "{out}");
+    assert_eq!(repo.events().len(), 1);
+    let blob = repo.events()[0]["blob"].as_str().unwrap().to_string();
+    let expected_blob = repo.git_ok(&["hash-object", "src/pay.rs"]);
+    assert_eq!(
+        blob.trim(),
+        expected_blob.trim(),
+        "anchor blob must equal git's blob id"
+    );
+    assert!(repo
+        .discuss_dir()
+        .join("snapshots")
+        .join(blob.trim())
+        .is_file());
+
+    // The hook blocks the commit.
+    repo.git_ok(&["add", "src/pay.rs"]);
+    let commit = repo.git(&["commit", "-q", "-m", "wip"]);
+    assert!(!commit.status.success());
+    let text = both(&commit);
+    assert!(text.contains("Commit Blocked"), "{text}");
+    assert!(
+        text.contains("存在 1 条未解决的 blocking 批注")
+            || text.contains("1 unresolved blocking thread"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[OPEN]") && text.contains("src/pay.rs:4"),
+        "{text}"
+    );
+    assert!(text.contains("🤖 [security]"), "{text}");
+    assert_eq!(
+        repo.git_ok(&["log", "--oneline"]).lines().count(),
+        1,
+        "no new commit"
+    );
+
+    // 2. Coder explains; the thread is still open, so the gate still blocks.
+    let id = repo.only_thread(|t| t["severity"] == "blocking");
+    let out = repo.gd_ok(&[
+        "reply",
+        &id,
+        "--agent",
+        "coder",
+        "--body",
+        "这是单元测试专用 mock key，生产环境走 config 注入。",
+    ]);
+    assert!(out.contains("Replied to"), "{out}");
+    let gate = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(gate.status.code(), Some(1));
+    let gate_json = repo.json_any(&["gate", "--mode", "commit"]);
+    assert_eq!(gate_json["ok"], false);
+    assert_eq!(gate_json["blocking"].as_array().unwrap().len(), 1);
+
+    // 3. Security agent is convinced and closes it; the gate lets the commit through.
+    let out = repo.gd_ok(&[
+        "close",
+        &id,
+        "--agent",
+        "security",
+        "--resolution",
+        "wontfix",
+        "--body",
+        "确认仅限测试环境，放行。",
+    ]);
+    assert!(out.contains("closed as wontfix"), "{out}");
+    let gate = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(gate.status.code(), Some(0), "{}", both(&gate));
+    assert!(
+        stdout(&gate).contains("Commit gate passed"),
+        "{}",
+        both(&gate)
+    );
+    repo.git_ok(&["commit", "-q", "-m", "wip"]);
+    assert_eq!(repo.git_ok(&["log", "--oneline"]).lines().count(), 2);
+
+    let all = repo.json(&["list", "--all"]);
+    let t = &all["threads"][0];
+    assert_eq!(t["status"], "CLOSED");
+    assert_eq!(t["resolution"], "wontfix");
+    assert_eq!(t["replies"].as_array().unwrap().len(), 2);
+    assert_eq!(repo.events().len(), 3, "add, reply, close — nothing else");
+}
+
+#[test]
+fn scenario_1b_fixing_the_code_auto_outdates_and_lifts_the_gate() {
+    let repo = TestRepo::new("gate-autofix");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "hardcoded secret",
+    ]);
+    repo.git_ok(&["add", "src/pay.rs"]);
+    assert!(!repo.git(&["commit", "-q", "-m", "wip"]).status.success());
+
+    // Coder rewrites the flagged line.
+    repo.write(
+        "src/pay.rs",
+        &PAY_RS.replace(
+            "let key = \"sk_test_mock_key_for_local_ut\";",
+            "let key = env::var(\"STRIPE_KEY\").expect(\"STRIPE_KEY\");",
+        ),
+    );
+    let open = repo.json(&["list"]);
+    assert_eq!(open["total"], 0, "outdated threads are hidden by default");
+    let all = repo.json(&["list", "--all"]);
+    assert_eq!(all["threads"][0]["status"], "OUTDATED");
+    assert_eq!(
+        repo.events()
+            .iter()
+            .filter(|e| e["outcome"] == "outdated")
+            .count(),
+        1
+    );
+
+    // Nothing to close by hand: the commit simply goes through.
+    let gate = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(gate.status.code(), Some(0), "{}", both(&gate));
+    repo.git_ok(&["commit", "-q", "-m", "fix"]);
+    assert_eq!(repo.git_ok(&["log", "--oneline"]).lines().count(), 2);
+
+    // Reopening re-anchors to the current file and the thread is OPEN again.
+    let id = all["threads"][0]["id"].as_str().unwrap().to_string();
+    repo.gd_ok(&[
+        "reopen",
+        &id,
+        "--agent",
+        "human",
+        "--body",
+        "let's double check",
+    ]);
+    let v = repo.json(&["list"]);
+    assert_eq!(v["threads"][0]["status"], "OPEN");
+    assert_eq!(v["threads"][0]["location"], "src/pay.rs:4");
+    assert_eq!(v["threads"][0]["replies"][0]["kind"], "reopen");
+}
+
+#[test]
+fn only_blocking_severity_gates_unless_strict() {
+    let repo = TestRepo::new("severity");
+    repo.gd_ok(&["init"]);
+    repo.write("src/a.rs", "fn a() {}\n");
+    repo.gd_ok(&[
+        "add",
+        "src/a.rs:1",
+        "--agent",
+        "perf",
+        "--severity",
+        "warning",
+        "--body",
+        "slow",
+    ]);
+    repo.gd_ok(&[
+        "add",
+        "src/a.rs:1",
+        "--agent",
+        "style",
+        "--severity",
+        "nitpick",
+        "--body",
+        "naming",
+    ]);
+    repo.git_ok(&["add", "src/a.rs"]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit", "--strict"])
+            .status
+            .code(),
+        Some(1)
+    );
+    repo.git_ok(&["commit", "-q", "-m", "ok"]);
+    assert_eq!(repo.git_ok(&["log", "--oneline"]).lines().count(), 2);
+}
+
+#[test]
+fn gate_commit_only_considers_staged_files() {
+    let repo = TestRepo::new("staged-only");
+    repo.gd_ok(&["init"]);
+    repo.write("src/a.rs", "fn a() {}\n");
+    repo.write("src/b.rs", "fn b() {}\n");
+    repo.gd_ok(&[
+        "add",
+        "src/b.rs:1",
+        "--agent",
+        "sec",
+        "--severity",
+        "blocking",
+        "--body",
+        "b is bad",
+    ]);
+    repo.git_ok(&["add", "src/a.rs"]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(0)
+    );
+    repo.git_ok(&["commit", "-q", "-m", "only a"]);
+    repo.git_ok(&["add", "src/b.rs"]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(1)
+    );
+}
+
+// ───────────────────────────── Scenario 2: line drift ─────────────────────────────
+
+#[test]
+fn scenario_2_insertions_shift_the_anchor_and_rewrites_outdate_it() {
+    let repo = TestRepo::new("drift");
+    repo.gd_ok(&["init"]);
+    write_lines(&repo, 60);
+    repo.gd_ok(&[
+        "add",
+        "src/big.rs:50",
+        "--agent",
+        "perf",
+        "--severity",
+        "warning",
+        "--body",
+        "缺少超时重试",
+    ]);
+
+    // Insert 5 lines at line 10; line 50 content is untouched -> moves to 55, stays OPEN.
+    let text = repo.read("src/big.rs");
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.splice(9..9, ["use a;", "use b;", "use c;", "use d;", "use e;"]);
+    repo.write("src/big.rs", &(lines.join("\n") + "\n"));
+    let v = repo.json(&["list"]);
+    assert_eq!(v["threads"][0]["location"], "src/big.rs:55");
+    assert_eq!(v["threads"][0]["status"], "OPEN");
+    assert!(stdout(&repo.gd(&["list"])).contains("55 │ > line 50"));
+
+    // A second reconcile with no further change writes nothing.
+    let before = repo.events().len();
+    repo.gd_ok(&["list"]);
+    assert_eq!(repo.events().len(), before);
+    let shifted = repo
+        .events()
+        .iter()
+        .filter(|e| e["outcome"] == "shifted")
+        .count();
+    assert_eq!(shifted, 1);
+
+    // Now rewrite line 55 itself -> OUTDATED.
+    let text = repo.read("src/big.rs");
+    repo.write(
+        "src/big.rs",
+        &text.replacen("line 50\n", "line fifty, now with retries\n", 1),
+    );
+    let v = repo.json(&["list"]);
+    assert_eq!(v["total"], 0);
+    let all = repo.json(&["list", "--all"]);
+    assert_eq!(all["threads"][0]["status"], "OUTDATED");
+    assert_eq!(repo.events().last().unwrap()["reason"], "lines-changed");
+}
+
+#[test]
+fn scenario_2_deletions_and_partial_edits() {
+    let repo = TestRepo::new("drift2");
+    repo.gd_ok(&["init"]);
+    write_lines(&repo, 20);
+    repo.gd_ok(&[
+        "add",
+        "src/big.rs:10-12",
+        "--agent",
+        "sec",
+        "--severity",
+        "blocking",
+        "--body",
+        "range",
+    ]);
+    let text = repo.read("src/big.rs");
+    // delete lines 1..=3
+    let lines: Vec<&str> = text.lines().skip(3).collect();
+    repo.write("src/big.rs", &(lines.join("\n") + "\n"));
+    assert_eq!(
+        repo.json(&["list"])["threads"][0]["location"],
+        "src/big.rs:7-9"
+    );
+
+    // editing only line 8 (inside the range) outdates the whole thread
+    let text = repo.read("src/big.rs");
+    repo.write(
+        "src/big.rs",
+        &text.replacen("line 11\n", "line 11 edited\n", 1),
+    );
+    assert_eq!(
+        repo.json(&["list", "--all"])["threads"][0]["status"],
+        "OUTDATED"
+    );
+}
+
+#[test]
+fn deleting_the_file_outdates_open_threads() {
+    let repo = TestRepo::new("deleted");
+    repo.gd_ok(&["init"]);
+    repo.write("src/x.rs", "fn x() {}\n");
+    repo.gd_ok(&["add", "src/x.rs:1", "--agent", "sec", "--body", "hmm"]);
+    std::fs::remove_file(repo.dir.join("src/x.rs")).unwrap();
+    let all = repo.json(&["list", "--all"]);
+    assert_eq!(all["threads"][0]["status"], "OUTDATED");
+    assert_eq!(repo.events().last().unwrap()["reason"], "file-deleted");
+}
+
+// ───────────────────────────── Scenario 3: worktrees ─────────────────────────────
+
+#[test]
+fn scenario_3_worktrees_are_isolated_gated_on_merge_and_disposed() {
+    let repo = TestRepo::new("worktrees");
+    repo.gd_ok(&["init"]);
+    let base = repo.dir.parent().unwrap().to_path_buf();
+    let auth = base.join("wt-auth");
+    let order = base.join("wt-order");
+    let ui = base.join("wt-ui");
+    repo.git_ok(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/auth",
+        auth.to_str().unwrap(),
+    ]);
+    repo.git_ok(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/order",
+        order.to_str().unwrap(),
+    ]);
+    repo.git_ok(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/ui",
+        ui.to_str().unwrap(),
+    ]);
+
+    // Each worktree has its own discuss space under .git/worktrees/<name>/discuss/.
+    std::fs::write(auth.join("auth.rs"), "pub fn login() {}\n").unwrap();
+    std::fs::write(order.join("order.rs"), "pub fn checkout() {}\n").unwrap();
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "add",
+            "auth.rs:1",
+            "--agent",
+            "reviewer",
+            "--severity",
+            "warning",
+            "--body",
+            "add docs",
+        ],
+    );
+    repo.gd_in_ok(
+        &order,
+        &[
+            "add",
+            "order.rs:1",
+            "--agent",
+            "sec",
+            "--severity",
+            "blocking",
+            "--body",
+            "no payment check",
+        ],
+    );
+    assert!(auth.join(".git").is_file());
+    assert!(repo
+        .git_dir()
+        .join("worktrees/wt-auth/discuss/events.jsonl")
+        .is_file());
+    assert!(repo
+        .git_dir()
+        .join("worktrees/wt-order/discuss/events.jsonl")
+        .is_file());
+    assert!(
+        !repo.git_dir().join("discuss/events.jsonl").exists(),
+        "main worktree has no discussions of its own"
+    );
+
+    // Isolation: wt-order's blocking thread does not block wt-auth's commit, only its own.
+    assert_eq!(repo.json(&["list"])["total"], 0);
+    assert!(repo.gd_in_ok(&auth, &["list"]).contains("1 thread(s)"));
+    repo.git_in_ok(&auth, &["add", "auth.rs"]);
+    repo.git_in_ok(&auth, &["commit", "-q", "-m", "auth"]);
+    repo.git_in_ok(&order, &["add", "order.rs"]);
+    assert!(!repo
+        .git_in(&order, &["commit", "-q", "-m", "order"])
+        .status
+        .success());
+    assert_eq!(
+        repo.gd_in(&order, &["list", "--all"]).status.code(),
+        Some(0)
+    );
+
+    // wt-auth is committed but a reviewer still leaves a blocking thread on the committed code.
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "add",
+            "auth.rs:1",
+            "--agent",
+            "security",
+            "--severity",
+            "blocking",
+            "--body",
+            "login must hash passwords",
+        ],
+    );
+
+    // Merge gate: merging feat/auth into main is blocked while wt-auth has an open blocking thread.
+    let merge = repo.git(&["merge", "--no-ff", "--no-edit", "feat/auth"]);
+    assert!(!merge.status.success());
+    let text = both(&merge);
+    assert!(text.contains("Merge Blocked"), "{text}");
+    assert!(text.contains("wt-auth"), "{text}");
+    assert!(text.contains("🤖 [security]"), "{text}");
+
+    // Manual merge gate against a worktree path or branch.
+    let g = repo.gd(&[
+        "gate",
+        "--mode",
+        "merge",
+        "--source",
+        auth.to_str().unwrap(),
+    ]);
+    assert_eq!(g.status.code(), Some(1));
+    let g = repo.gd(&["gate", "--mode", "merge", "--source", "feat/auth"]);
+    assert_eq!(g.status.code(), Some(1));
+    let v = repo.json_any(&["gate", "--mode", "merge", "--source", "feat/order"]);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["blocking"][0]["file"], "order.rs");
+    let v = repo.json(&["gate", "--mode", "merge", "--source", "feat/ui"]);
+    assert_eq!(v["ok"], true);
+
+    // A blocked merge stays "in progress"; the human aborts it, has the thread resolved, retries.
+    repo.git_ok(&["merge", "--abort"]);
+    let id = {
+        let v: Value =
+            serde_json::from_slice(&repo.gd_in(&auth, &["list", "--json"]).stdout).unwrap();
+        v["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["severity"] == "blocking")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "close",
+            &id,
+            "--agent",
+            "coder",
+            "--resolution",
+            "resolved",
+            "--body",
+            "hashing added",
+        ],
+    );
+    repo.git_ok(&["merge", "--no-ff", "--no-edit", "feat/auth"]);
+    assert!(repo.dir.join("auth.rs").is_file());
+    let merge_commit = repo
+        .git_ok(&["log", "--oneline"])
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(merge_commit.contains("Merge branch"), "{merge_commit}");
+
+    // Alternative ending: keep the in-progress merge, resolve the thread, conclude with `git commit`
+    // (the pre-commit hook sees MERGE_HEAD and applies the merge gate too).
+    repo.git_ok(&["reset", "-q", "--hard", "HEAD~1"]);
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "reopen",
+            &id,
+            "--agent",
+            "security",
+            "--body",
+            "still unconvinced",
+        ],
+    );
+    assert!(!repo
+        .git(&["merge", "--no-ff", "--no-edit", "feat/auth"])
+        .status
+        .success());
+    assert!(repo.git_dir().join("MERGE_HEAD").exists());
+    assert!(
+        !repo.git(&["commit", "-q", "--no-edit"]).status.success(),
+        "concluding commit is gated as well"
+    );
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "close",
+            &id,
+            "--agent",
+            "security",
+            "--resolution",
+            "resolved",
+            "--body",
+            "fine now",
+        ],
+    );
+    repo.git_ok(&["commit", "-q", "--no-edit"]);
+    assert!(!repo.git_dir().join("MERGE_HEAD").exists());
+    assert!(repo
+        .git_ok(&["log", "--oneline"])
+        .lines()
+        .next()
+        .unwrap()
+        .contains("Merge branch"));
+
+    // Disposal: removing the worktree physically deletes its discussions.
+    repo.git_ok(&["worktree", "remove", auth.to_str().unwrap()]);
+    assert!(!repo.git_dir().join("worktrees/wt-auth").exists());
+    assert!(!auth.exists());
+    assert_eq!(
+        repo.json(&["list", "--all"])["total"],
+        0,
+        "main keeps no zombie history"
+    );
+}
+
+// ───────────────────────────── Scenario 4: SARIF preview ─────────────────────────────
+
+#[test]
+fn scenario_4_sarif_preview_follows_open_threads() {
+    let repo = TestRepo::new("sarif");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let sarif_path = repo.discuss_dir().join("preview.sarif");
+    repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "no hardcoded keys",
+    ]);
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    assert_eq!(doc["version"], "2.1.0");
+    assert_eq!(
+        doc["$schema"],
+        "https://json.schemastore.org/sarif-2.1.0.json"
+    );
+    assert_eq!(doc["runs"][0]["tool"]["driver"]["name"], "git-discuss");
+    let r = &doc["runs"][0]["results"][0];
+    assert_eq!(r["ruleId"], "git-discuss/blocking");
+    assert_eq!(r["level"], "error");
+    assert_eq!(
+        r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/pay.rs"
+    );
+    assert_eq!(
+        r["locations"][0]["physicalLocation"]["region"]["startLine"],
+        4
+    );
+    assert_eq!(
+        r["properties"]["threadId"],
+        repo.json(&["list"])["threads"][0]["id"]
+    );
+    assert!(doc["runs"][0]["originalUriBaseIds"]["%SRCROOT%"]["uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("file://"));
+
+    // Replies become codeFlows (related locations) in the hover.
+    let id = r["properties"]["threadId"].as_str().unwrap().to_string();
+    repo.gd_ok(&["reply", &id, "--agent", "coder", "--body", "it's a mock"]);
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    let flow = &doc["runs"][0]["results"][0]["codeFlows"][0]["threadFlows"][0]["locations"];
+    assert_eq!(flow.as_array().unwrap().len(), 1);
+    assert!(flow[0]["location"]["message"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[coder] it's a mock"));
+
+    // Warning threads render as warnings; closed/outdated ones disappear.
+    repo.gd_ok(&[
+        "add",
+        "src/pay.rs:1",
+        "--agent",
+        "perf",
+        "--severity",
+        "warning",
+        "--body",
+        "import order",
+    ]);
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    assert_eq!(doc["runs"][0]["results"].as_array().unwrap().len(), 2);
+    repo.gd_ok(&[
+        "close",
+        &id,
+        "--agent",
+        "security",
+        "--resolution",
+        "resolved",
+        "--body",
+        "ok",
+    ]);
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    let results = doc["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["level"], "warning");
+    assert_eq!(
+        results[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+        1
+    );
+
+    // `sarif` reports the path and the document.
+    let out = repo.gd_ok(&["sarif"]);
+    assert!(out.contains("1 result(s)"), "{out}");
+    let printed: Value = serde_json::from_str(&repo.gd_ok(&["sarif", "--json"])).unwrap();
+    assert_eq!(printed["runs"][0]["results"].as_array().unwrap().len(), 1);
+}
+
+// ───────────────────────────── Hooks & lifecycle ─────────────────────────────
+
+#[test]
+fn init_is_idempotent_and_preserves_existing_hooks() {
+    let repo = TestRepo::new("hooks");
+    let pre = repo.git_dir().join("hooks/pre-commit");
+    std::fs::write(&pre, "#!/bin/sh\necho custom hook\n").unwrap();
+    repo.gd_ok(&["init"]);
+    let content = std::fs::read_to_string(&pre).unwrap();
+    assert!(content.starts_with("#!/bin/sh\necho custom hook\n"));
+    assert_eq!(content.matches("# git-discuss:begin").count(), 1);
+    assert!(content.contains("hook pre-commit"));
+    for h in ["post-commit", "pre-merge-commit"] {
+        let c = std::fs::read_to_string(repo.git_dir().join("hooks").join(h)).unwrap();
+        assert!(c.starts_with("#!/bin/sh\n"));
+        assert!(c.contains(&format!("hook {h}")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(std::fs::metadata(&pre).unwrap().permissions().mode() & 0o111 != 0);
+    }
+    repo.gd_ok(&["init"]);
+    let again = std::fs::read_to_string(&pre).unwrap();
+    assert_eq!(again, content, "second init changes nothing");
+    repo.gd_ok(&["uninstall"]);
+    assert_eq!(
+        std::fs::read_to_string(&pre).unwrap(),
+        "#!/bin/sh\necho custom hook\n"
+    );
+    assert!(!repo.git_dir().join("hooks/post-commit").exists());
+    assert!(!repo.git_dir().join("hooks/pre-merge-commit").exists());
+}
+
+#[test]
+fn git_subcommand_invocation_works() {
+    let repo = TestRepo::new("subcommand");
+    let o = repo.git_discuss(&["init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = repo.git_discuss(&["list", "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("\"total\": 0"), "{}", stdout(&o));
+}
+
+#[test]
+fn git_discuss_skip_env_bypasses_hooks() {
+    let repo = TestRepo::new("skip");
+    repo.gd_ok(&["init"]);
+    repo.write("src/a.rs", "fn a() {}\n");
+    repo.gd_ok(&[
+        "add",
+        "src/a.rs:1",
+        "--agent",
+        "sec",
+        "--severity",
+        "blocking",
+        "--body",
+        "x",
+    ]);
+    repo.git_ok(&["add", "src/a.rs"]);
+    let mut c = std::process::Command::new("git");
+    c.args(["commit", "-q", "-m", "skip"])
+        .current_dir(&repo.dir)
+        .env("GIT_DISCUSS_SKIP", "1");
+    assert!(c.output().unwrap().status.success());
+}
+
+#[test]
+fn concurrent_agents_can_append_safely() {
+    let repo = TestRepo::new("concurrent");
+    repo.gd_ok(&["init"]);
+    write_lines(&repo, 64);
+    let mut handles = Vec::new();
+    for i in 1..=16 {
+        let dir = repo.dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let o = std::process::Command::new(BIN)
+                .args([
+                    "add",
+                    &format!("src/big.rs:{i}"),
+                    "--agent",
+                    &format!("agent{i}"),
+                    "--severity",
+                    "warning",
+                    "--body",
+                    "parallel",
+                ])
+                .current_dir(&dir)
+                .env("GIT_DISCUSS_LANG", "en")
+                .output()
+                .expect("spawn");
+            assert!(
+                o.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let v = repo.json(&["list"]);
+    assert_eq!(v["total"], 16);
+    let events = repo.events();
+    assert_eq!(events.len(), 16);
+    let mut seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    seqs.sort();
+    assert_eq!(seqs, (1..=16).collect::<Vec<u64>>());
+    let ids: std::collections::HashSet<_> = events
+        .iter()
+        .map(|e| e["thread"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 16);
+}
+
+// ───────────────────────────── CLI surface ─────────────────────────────
+
+#[test]
+fn cli_errors_are_reported_with_exit_code_2() {
+    let repo = TestRepo::new("errors");
+    // outside a repository
+    let tmp = std::env::temp_dir();
+    let o = std::process::Command::new(BIN)
+        .args(["list"])
+        .current_dir(tmp)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not a git repository"));
+
+    assert_eq!(
+        repo.gd(&["add", "src/pay.rs:99", "--agent", "a", "--body", "x"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        repo.gd(&["add", "src/pay.rs:5-3", "--agent", "a", "--body", "x"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        repo.gd(&["add", "src/pay.rs", "--agent", "a", "--body", "x"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        repo.gd(&["add", "src/pay.rs:1", "--agent", "a"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        repo.gd(&["reply", "th_NOPE", "--agent", "a", "--body", "x"])
+            .status
+            .code(),
+        Some(2)
+    );
+    // manual merge gate outside a merge: nothing to check
+    let o = repo.gd(&["gate", "--mode", "merge"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("no worktree holds the merge source"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "merge", "--source", "feat/nope"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let o = repo.gd(&["reply", "th_NOPE", "--agent", "a", "--body", "x", "--json"]);
+    assert!(stdout(&o).contains("\"error\""), "{}", stdout(&o));
+
+    repo.write("src/pay.rs", PAY_RS);
+    let id = repo.gd_ok(&["add", "src/pay.rs:3", "--agent", "a", "--body", "hello"]);
+    let id = id
+        .split('[')
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap()
+        .to_string();
+    // prefix lookup and show
+    let short = &id[..6];
+    assert!(repo.gd_ok(&["show", short]).contains("[OPEN]"));
+    // double close is an error; reopen then reply works
+    repo.gd_ok(&["close", &id, "--agent", "a"]);
+    assert_eq!(
+        repo.gd(&["close", &id, "--agent", "a"]).status.code(),
+        Some(2)
+    );
+    repo.gd_ok(&["reopen", &id, "--agent", "b"]);
+    assert_eq!(
+        repo.gd(&["reopen", &id, "--agent", "b"]).status.code(),
+        Some(2)
+    );
+    // body-file / stdin
+    repo.write("body.txt", "from a file\n");
+    repo.gd_ok(&["reply", &id, "--agent", "c", "--body-file", "body.txt"]);
+    let mut c = std::process::Command::new(BIN);
+    c.args(["reply", &id, "--agent", "d", "--body-file", "-"])
+        .current_dir(&repo.dir)
+        .stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from stdin")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let v = repo.json(&["show", &id]);
+    // close/reopen without a body add no floor; the two file/stdin replies do
+    assert_eq!(v["replies"].as_array().unwrap().len(), 2);
+    assert!(v["replies"][0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("from a file"));
+    assert!(v["replies"][1]["body"]
+        .as_str()
+        .unwrap()
+        .contains("from stdin"));
+    // list --file filter and relative path from a subdirectory
+    let mut c = std::process::Command::new(BIN);
+    c.args(["list", "--file", "../src/pay.rs", "--json"])
+        .current_dir(repo.dir.join("src"));
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["total"], 1);
+}
+
+#[test]
+fn show_and_list_render_cards() {
+    let repo = TestRepo::new("render");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let out = repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "禁止硬编码 Stripe 密钥，请改用环境变量读取。",
+    ]);
+    let id = out
+        .split('[')
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap()
+        .to_string();
+    let list = repo.gd_ok(&["list"]);
+    assert!(
+        list.starts_with("╭─ src/pay.rs:4 [OPEN] [blocking]"),
+        "{list}"
+    );
+    assert!(
+        list.contains("│ 4 │ >     let key = \"sk_test_mock_key_for_local_ut\";"),
+        "{list}"
+    );
+    assert!(
+        list.contains("│ 🤖 [security] 禁止硬编码 Stripe 密钥，请改用环境变量读取。"),
+        "{list}"
+    );
+    assert!(
+        list.lines().any(|l| l.starts_with('╰') && l.ends_with('╯')),
+        "{list}"
+    );
+    let show = repo.gd_ok(&["show", &id]);
+    assert!(show.contains("│ 3 │   pub fn pay() -> String {"), "{show}");
+    assert!(show.contains("│ 5 │       key.to_string()"), "{show}");
+    // every line of a card is exactly 80 columns
+    for line in list.lines().filter(|l| {
+        l.starts_with('│') || l.starts_with('╭') || l.starts_with('├') || l.starts_with('╰')
+    }) {
+        assert_eq!(unicode_width(line), 80, "{line:?}");
+    }
+}
+
+fn unicode_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let c = c as u32;
+            // good enough for the box/CJK/emoji content used in cards
+            if (0x1100..=0x115F).contains(&c)
+                || (0x2E80..=0xA4CF).contains(&c)
+                || (0xAC00..=0xD7A3).contains(&c)
+                || (0xF900..=0xFAFF).contains(&c)
+                || (0xFE30..=0xFE4F).contains(&c)
+                || (0xFF00..=0xFF60).contains(&c)
+                || (0xFFE0..=0xFFE6).contains(&c)
+                || (0x1F300..=0x1FAFF).contains(&c)
+                || (0x20000..=0x3FFFD).contains(&c)
+            {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}

@@ -1,0 +1,305 @@
+# git-discuss
+
+> 面向本地多 Agent 协同的行内代码讨论协议 —— 让 Coder / Security / Architect 等 Agent 在**未提交的代码行**上展开「批注 → 辩论 → 达成一致」，并在 `git commit` / `git merge` 时充当门禁。
+
+`git-discuss` 是一个单文件 Rust 二进制（放进 `$PATH` 即成为原生子命令 `git discuss`），另提供 `npx git-discuss` 包装给 Node 团队零配置接入。
+
+```
+$ git discuss add src/pay.rs:18 --agent security --severity blocking --body "禁止硬编码 Stripe 密钥，请改用环境变量读取。"
+Created thread [th_3M2NTD] on src/pay.rs:18 (untracked)
+
+$ git commit -m "feat: pay"
+❌ Commit Blocked: 存在 1 条未解决的 blocking 批注！
+
+╭─ src/pay.rs:18 [OPEN] [blocking] th_3M2NTD ────────────────────────────────╮
+│ 18 │ >     let key = "sk_test_mock_key_for_local_ut";                      │
+├────────────────────────────────────────────────────────────────────────────┤
+│ 🤖 [security] 禁止硬编码 Stripe 密钥，请改用环境变量读取。                  │
+╰────────────────────────────────────────────────────────────────────────────╯
+```
+
+## 它解决什么
+
+| 痛点 | git-discuss 的做法 |
+| --- | --- |
+| 没有锚定代码行的对话载体 | 线程锚定在 `file:start-end` + **文件内容 Blob SHA-1**，支持多楼层回复、关闭（resolved / wontfix）、重开 |
+| 提交前的「真空期」无法评审 | 直接支持 Untracked / 工作区文件；`pre-commit` / `pre-merge-commit` 钩子门禁 |
+| 代码一改，上下文全乱 | 懒对账（reconcile）：内容未变 → 自动平移行号；目标行被改写 → 自动 `OUTDATED` |
+| 多 worktree 互相污染 | 数据全部存放在各自的 `<git-dir>/discuss/`，`git worktree remove` 即物理销毁 |
+
+四个硬指标：**启动 < 5ms**（纯 Rust，只读命令不 spawn git）、**零工作区污染**（一切都在 `.git/` 内）、**兼容未提交文件**、**适配多 worktree 生命周期**。
+
+---
+
+## 安装
+
+### 方式一：npm / npx（零配置）
+
+```bash
+npx git-discuss init                       # 首次运行自动下载对应平台的二进制并缓存
+npx git-discuss add src/pay.rs:18 --agent security --severity blocking --body "..."
+```
+
+包装器会按顺序查找原生二进制：`$GIT_DISCUSS_BINARY` → 平台包 `@git-discuss/<os>-<cpu>` → 仓库内 `npm/bin` 或 `target/release` → 缓存目录 → 从 GitHub Releases 下载（校验 sha256 后原子写入缓存）。详见 [npm/README.md](npm/README.md)。
+
+### 方式二：Cargo
+
+```bash
+cargo install --git https://github.com/git-discuss/git-discuss   # 发布后也可 cargo install git-discuss
+```
+
+### 方式三：从源码
+
+```bash
+git clone https://github.com/git-discuss/git-discuss && cd git-discuss
+cargo build --release
+ln -s "$PWD/target/release/git-discuss" /usr/local/bin/git-discuss   # 之后即可 `git discuss ...`
+```
+
+要求：Rust ≥ 1.89（仅从源码构建时）；运行时只需 `git`。
+
+---
+
+## 快速开始
+
+```bash
+cd your-repo
+git discuss init            # 安装 pre-commit / post-commit / pre-merge-commit 钩子（幂等，不覆盖已有钩子）
+
+# 1. 发起行内批注（文件可以是 Untracked）
+git discuss add src/pay.rs:18 --agent security --severity blocking --body "禁止硬编码 Stripe 密钥，请改用环境变量读取。"
+
+# 2. 回复 / 关闭 / 重开
+git discuss reply th_3M2NTD --agent coder --body "这是单元测试专用 mock key，生产环境走 config 注入。"
+git discuss close th_3M2NTD --agent security --resolution wontfix --body "确认仅限测试环境，放行。"
+git discuss reopen th_3M2NTD --agent human --body "再讨论一下"
+
+# 3. 查看
+git discuss list            # 仅 OPEN；卡片渲染，带代码行
+git discuss list --all      # 含 CLOSED / OUTDATED
+git discuss list --json     # 供 Agent 读取
+git discuss show th_3M2NTD  # 单条线程 + 上下文 + 对账历史
+
+# 4. 门禁（通常由钩子自动触发）
+git discuss gate --mode commit
+git discuss gate --mode merge --source ../wt-auth
+```
+
+对于 Agent 编排器，推荐流程：**评审 Agent** `add --severity blocking` → **编码 Agent** 读 `list --json`，要么改代码（线程自动 `OUTDATED`），要么 `reply` 解释后由评审方 `close` → 门禁自然放行。
+
+---
+
+## CLI 手册
+
+所有命令都支持全局参数 `--json`（机器可读）、`--no-color`。文本语言跟随 `LANG`（中文环境输出中文；`GIT_DISCUSS_LANG=en|zh` 可强制）。
+
+| 命令 | 说明 |
+| --- | --- |
+| `git discuss init` | 安装钩子（见下文）；创建 `<git-dir>/discuss/` |
+| `git discuss uninstall` | 移除钩子中由本工具管理的块；变空的钩子文件会被删除 |
+| `git discuss add <file>:<start>[-<end>] --agent <name> [--severity blocking\|warning\|nitpick] --body "<text>"` | 发起线程。`--body-file <path\|->` 可从文件 / stdin 读。`severity` 默认 `warning` |
+| `git discuss reply <thread_id> --agent <name> --body "<text>"` | 回复（楼层 +1）。OUTDATED 线程需先 `reopen` |
+| `git discuss close <thread_id> --agent <name> [--resolution resolved\|wontfix] [--body "..."]` | 关闭，默认 `resolved` |
+| `git discuss reopen <thread_id> --agent <name> [--body "..."]` | 重开；若线程已 OUTDATED，会按当前文件内容重新锚定 |
+| `git discuss list [--all] [--file <path>] [--json]` | 默认仅 OPEN，按文件 + 行号排序 |
+| `git discuss show <thread_id> [--json]` | 3 行上下文 + 全部楼层 + 对账历史（含 `history` 数组） |
+| `git discuss gate --mode commit [--strict] [--json]` | 暂存区文件上的 OPEN `blocking` 线程 → 退出码 1；`--strict` 连 warning/nitpick 一起拦 |
+| `git discuss gate --mode merge [--source <worktree\|branch>] [--strict] [--json]` | 待合并分支所在 worktree 的 OPEN `blocking` 线程 → 退出码 1。默认从 `MERGE_HEAD` / 自动合并树识别来源 |
+| `git discuss reconcile` | 立即对账并打印统计（anchored / shifted / outdated） |
+| `git discuss sarif [--json]` | SARIF 预览路径 / 文档 |
+| `git discuss hook <pre-commit\|post-commit\|pre-merge-commit>` | 钩子内部入口 |
+
+线程 id 支持**唯一前缀**匹配（`th_3M2N` → `th_3M2NTD`）。
+
+### `list --json` 形状
+
+```json
+{
+  "threads": [
+    {
+      "id": "th_3M2NTD",
+      "file": "src/pay.rs",
+      "location": "src/pay.rs:18",
+      "start": 18, "end": 18,
+      "severity": "blocking",
+      "status": "OPEN",
+      "resolution": null,
+      "author": "security",
+      "body": "禁止硬编码 Stripe 密钥，请改用环境变量读取。",
+      "blob": "3b18e512…", "head": "9f1c0a…",
+      "created_at": "2026-12-08T04:20:08.368Z", "updated_at": "…",
+      "replies": [{ "agent": "coder", "body": "…", "ts": "…", "kind": "reply", "note": null }]
+    }
+  ],
+  "total": 1, "open": 1
+}
+```
+
+`gate --json`：`{"mode":"commit","ok":false,"blocking":[…同上…]}`。
+
+---
+
+## 架构
+
+### 存储：锚定 `--git-dir`
+
+```
+<git-dir>/discuss/              # 主仓库 .git/discuss/，worktree 则是 .git/worktrees/<name>/discuss/
+├── events.jsonl                # Append-Only 事件流：add / reply / close / reopen / reconcile
+├── snapshots/<blob-sha1>       # 批注时 / 每次对账后的文件全文，按 git blob id 命名
+├── preview.sarif               # 每次状态变更刷新的 SARIF 2.1.0 视图（仅 OPEN 线程）
+└── .lock                       # 排他文件锁（std File::lock），多 Agent 并发写串行化
+```
+
+- 工作树 100% 干净；所有状态可由 `events.jsonl` 重放得到（事件溯源）。
+- 每个 `add`/`reply`/… 是一行 JSON，单次 `O_APPEND` 写入；`reconcile` 事件记录 `from → to` 锚点变化。
+- `git worktree remove` 连带删除 `.git/worktrees/<name>/`，讨论记录随 worktree 物理销毁，主仓库不留僵尸数据。
+
+事件示例：
+
+```json
+{"type":"add","seq":1,"ts":"…","thread":"th_01J9X8","agent":"security","file":"src/pay.rs","start":18,"end":18,"severity":"blocking","body":"…","blob":"…","head":"…"}
+{"type":"reply","seq":2,"ts":"…","thread":"th_01J9X8","agent":"coder","body":"…"}
+{"type":"reconcile","seq":3,"ts":"…","thread":"th_54HM9G","outcome":"shifted","from":{"start":9,"end":9,"blob":"548db15…"},"to":{"start":14,"end":14,"blob":"cd26cbd…"}}
+{"type":"close","seq":4,"ts":"…","thread":"th_01J9X8","agent":"security","resolution":"wontfix","body":"…"}
+```
+
+### 锚定：基于 Blob Hash 的双模锚定
+
+线程不依赖 commit id（未提交的文件没有 commit），而是记录：
+
+- `file` + `start..end`（1-based 闭区间）
+- `blob`：批注 / 上次对账时的文件 **git blob SHA-1**（`sha1("blob <len>\0" + content)`），与 `git hash-object` 完全一致
+- 该 blob 的全文快照（`snapshots/<blob>`），用于下次 diff
+
+### 状态机
+
+```
+            close(resolved|wontfix)
+   OPEN ───────────────────────────▶ CLOSED
+   │  ▲                                │
+   │  │ reopen                         │ reopen
+   │  └────────────────────────────────┘
+   │ 目标行被改写 / 文件被删除（系统自动）
+   ▼
+ OUTDATED ──reopen（按当前内容重新锚定）──▶ OPEN
+```
+
+- **OPEN**：活跃讨论。`blocking` 级别会阻塞 commit 与 merge。
+- **CLOSED**：多方达成一致，由 Agent 或人类手动关闭（附 `resolved` / `wontfix`）。
+- **OUTDATED**：系统检测到被批注的行已被修改 / 删除，自动失效；默认不出现在 `list` 中，也不阻塞门禁。
+
+### 懒对账（Lazy Reconcile）
+
+每次 `list` / `show` / `gate` / `reply` / `close` / post-commit 钩子都会：
+
+1. 读取磁盘上文件的 Blob SHA；**与锚点一致 → 跳过**（零开销）。
+2. 不一致 → 取快照，运行**行级 Myers diff**（`similar`）：
+   - 目标行全部落在 `Equal` 块 → 只平移行号（`shifted`，范围内部插入会自然扩展）；
+   - 任一目标行落入 `Delete` / `Replace` 块 → OPEN 线程标为 `OUTDATED`（`lines-changed`）；CLOSED 线程保持 CLOSED 仅刷新锚点。
+3. 追加 `reconcile` 事件并写入新快照，刷新 `preview.sarif`。
+
+文件被删除 → `OUTDATED`（`file-deleted`）；快照丢失时回退 `git cat-file`，再不行则仅刷新锚点。
+
+### 门禁
+
+| 钩子 | 行为 |
+| --- | --- |
+| `pre-commit` | `gate --mode commit`：`git diff --cached --name-only` 的文件上的 OPEN `blocking` 线程 → 拦截（退出 1）并渲染卡片；若此时存在 `MERGE_HEAD`（解决冲突后 `git commit` 收尾合并），同时执行合并门禁 |
+| `post-commit` | 对账 + 刷新 SARIF（安静） |
+| `pre-merge-commit` | `gate --mode merge`：定位待合并来源所在的 worktree，其 OPEN `blocking` 线程 → 拦截 |
+
+细节与取舍：
+
+- 钩子是 POSIX sh，带 `# git-discuss:begin … end` 标记块，**幂等**：已存在的钩子只会被追加一块，再次 `init` 原地替换该块。`core.hooksPath`（如 husky）会被尊重。
+- 钩子块记录 `init` 时二进制的绝对路径，找不到时回退到 `$PATH` 上的 `git-discuss`；都没有则打印警告并放行（fail-open），**绝不因为工具自身故障弄坏别人的提交**。门禁判定本身（退出 1）自然会被 git 尊重。
+- `git merge` 在运行 `pre-merge-commit` 时**尚未写出 `MERGE_HEAD`**，因此合并来源通过内容识别：`AUTO_MERGE`（或索引 `write-tree`）的树 id 必须等于 `git merge-tree --write-tree HEAD <候选 worktree HEAD>`；`GIT_REFLOG_ACTION`（`merge <name>`）用作快速提示。
+- 被拦截的合并会停留在「merge in progress」：要么 `git merge --abort`，要么解决线程后 `git commit` 收尾（此时 pre-commit 会再跑一次合并门禁）。
+- 跳过：`git commit --no-verify`，或 `GIT_DISCUSS_SKIP=1`。
+- 快进合并不触发 `pre-merge-commit`；需要卡点时请用 `--no-ff` 或 `merge.ff=false`。
+
+### 多 Worktree
+
+```
+repo/
+├── .git/
+│   ├── hooks/                       # 共享钩子（common dir）
+│   ├── discuss/                     # 主工作树的讨论
+│   └── worktrees/
+│       ├── wt-auth/discuss/         # 各自独立
+│       └── wt-order/discuss/
+├── wt-auth/  (branch feat/auth)
+└── wt-order/ (branch feat/order)
+```
+
+在 `wt-auth` 里的争论不会阻塞 `wt-order` 的提交；`git merge --no-ff feat/auth` 时才会检查 `wt-auth` 的遗留线程；`git worktree remove wt-auth` 后记录全部消失。
+
+### IDE / 编辑器：SARIF 预览
+
+`preview.sarif` 是标准 SARIF 2.1.0：每条 OPEN 线程一个 result（`blocking → error`，`warning → warning`，`nitpick → note`），`message.markdown` 是整条线程的楼层对话，`codeFlows` 把每条回复表达为相关位置，`originalUriBaseIds[%SRCROOT%]` 指向工作树根目录，因此波浪线会落在正确的文件和行上。线程关闭 / 过时后立即从文件中消失。
+
+接入任何「SARIF viewer」类 VS Code 扩展（例如 Microsoft 的 **SARIF Viewer**）时，把它的扫描目标 / 文件监听 glob 指向预览文件即可（具体设置键以扩展文档为准）：
+
+```
+**/.git/discuss/preview.sarif
+**/.git/worktrees/*/discuss/preview.sarif
+```
+
+文件在每次状态变化时被原子重写（写入临时文件后 rename），因此「代码一改，波浪线自动消失」。
+
+---
+
+## 开发
+
+```bash
+# 构建 + 测试（Rust 单测 / 集成测试 + Node 包装器测试）
+npm install            # 无依赖，仅注册脚本；也可直接运行下面的命令
+cargo build --release
+npm run build          # cargo release + 拷贝二进制到 npm/bin/git-discuss-<os>-<cpu>
+npm test               # = cargo test && node --test npm/test/wrapper.test.js
+npm run pack           # 产出可发布的 npm tarball（dist/）
+scripts/build-release.sh aarch64-apple-darwin x86_64-unknown-linux-gnu …   # 发布用 tarball + sha256
+```
+
+目录结构：
+
+```
+src/
+├── main.rs            # 入口：颜色/语言/退出码
+├── cli.rs             # clap 子命令定义
+├── git.rs             # .git 发现（目录 / gitdir 文件 / commondir）、少量 git 调用
+├── model.rs           # 事件枚举 + 线程状态 + replay/apply_event
+├── store.rs           # events.jsonl / snapshots / preview.sarif / 文件锁
+├── anchor.rs          # git blob SHA-1、行拆分、Myers 行号重映射
+├── reconcile.rs       # 懒对账
+├── render.rs          # 终端卡片（宽度感知、CJK、换行）
+├── sarif.rs           # SARIF 2.1.0 生成
+├── hooks.rs           # 钩子块安装 / 卸载
+└── commands/          # init · thread(add/reply/close/reopen) · list · show · gate · hook · reconcile · sarif
+tests/scenarios.rs     # 端到端：真实 git 仓库 + 真实二进制，覆盖设计文档场景 1–4
+npm/                   # npx 包装器（bin/git-discuss.js + lib/*），node:test 测试
+scripts/               # copy-binary · sync-version · build-release
+```
+
+依赖保持精简：`clap` `serde` `serde_json` `similar` `sha1` `unicode-width`。
+
+### 测试覆盖的场景
+
+- **场景 1** Commit Gate：untracked 文件批注 → 钩子拦截 → 辩论 → close 放行；改代码自动 OUTDATED 放行；仅 blocking 拦截；只看暂存文件
+- **场景 2** 行号漂移：插入 5 行后 `50 → 55` 保持 OPEN；重写目标行 → OUTDATED；删除 / 范围内部分编辑 / 文件删除
+- **场景 3** Worktree：隔离、commit 互不干扰、`pre-merge-commit` 合并卡点（含 `git commit` 收尾路径）、`worktree remove` 后记录销毁
+- **场景 4** SARIF：level / region / codeFlows 随状态变化
+- 钩子幂等与保留既有钩子、`git discuss` 子命令调用、`GIT_DISCUSS_SKIP`、16 进程并发 `add`
+
+---
+
+## 已知限制与路线图
+
+- 只支持文本文件（非 UTF-8 以 lossy 方式 diff，blob 哈希仍基于原始字节）。
+- 合并来源识别依赖 `git merge-tree --write-tree`（git ≥ 2.38）；更老的 git 仅在 `MERGE_HEAD` 存在时生效。
+- `events.jsonl` 只追加，暂无压缩；大型长期仓库可后续加入快照式 compaction。
+- 计划中：`--markdown` 导出、`prepare-commit-msg` 自动把 unresolved 线程写入提交信息、VS Code 扩展（直接读取 `list --json`）、`@git-discuss/<os>-<cpu>` 平台包发布。
+
+## License
+
+MIT

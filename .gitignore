@@ -1,0 +1,14 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node
+node_modules/
+npm/dist/
+# prebuilt binaries copied by `npm run build` (rebuild with cargo, never commit)
+npm/bin/git-discuss-*
+*.tar.gz
+*.tgz
+
+# pi harness artifacts
+.pi/
