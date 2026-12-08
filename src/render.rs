@@ -2,13 +2,15 @@
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::model::{Post, PostKind, Status, Thread};
+use crate::lang::Lang;
+use crate::model::{Post, PostKind, Review, Status, Thread, Verdict};
 
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
+const RED: &str = "\x1b[31m";
 const BOLD: &str = "\x1b[1m";
 
 pub struct Renderer {
@@ -88,11 +90,14 @@ impl Renderer {
         out.push_str(&format!("├{}┤\n", "─".repeat(self.width - 2)));
         out.push_str(&self.post(
             &Post {
+                id: Some(t.id.clone()),
                 agent: t.author.clone(),
                 body: t.body.clone(),
                 ts: t.created_at.clone(),
                 kind: PostKind::Reply,
                 note: None,
+                edited: t.edited,
+                edits: Vec::new(),
             },
             0,
         ));
@@ -140,6 +145,11 @@ impl Renderer {
                 Some(CYAN),
             ),
             PostKind::Reopen => (" (reopened)".to_string(), Some(YELLOW)),
+        };
+        let note = if p.edited {
+            format!("{note} (edited)")
+        } else {
+            note
         };
         let head = format!("{bar}🤖 [{}]{note} ", p.agent);
         let head_width = head.width();
@@ -233,6 +243,98 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
         out.push(line.trim_end().to_string());
     }
     out
+}
+
+/// Sign-off matrix: each agent's standing verdict with its summary.
+pub fn review_matrix(worktree: &str, reviews: &[&Review], color: bool, lang: &Lang) -> String {
+    let mut out = format!(
+        "=== {} ===\n",
+        lang.t(
+            &format!("Review Summary (Worktree: {worktree})"),
+            &format!("评审总评（Worktree: {worktree}）"),
+        )
+    );
+    if reviews.is_empty() {
+        out.push_str(&format!(
+            "  {}\n",
+            lang.t("(no reviews yet)", "（尚无评审结论）")
+        ));
+        return out;
+    }
+    let aw = reviews.iter().map(|r| r.agent.width()).max().unwrap_or(0);
+    for r in reviews {
+        let (icon, c) = match r.verdict {
+            Verdict::Approve => ("✅", GREEN),
+            Verdict::ApproveWithComments => ("💬", CYAN),
+            Verdict::RequestChanges => ("❌", RED),
+            Verdict::Comment => ("💬", DIM),
+        };
+        // `[name]` followed by padding so the verdict column lines up
+        let pad = (aw - r.agent.width()) + 2;
+        let head = format!("{icon} [{}]{:pad$}", r.agent, "");
+        let verdict = format!("{:<22}", r.verdict.label());
+        let budget = 80usize.saturating_sub(head.width() + 22);
+        let summary = truncate(&format!("\"{}\"", r.summary.replace('\n', " ")), budget);
+        out.push_str(&format!(
+            "{head}{}{summary}\n",
+            paint(&verdict, Some(c), color)
+        ));
+    }
+    out
+}
+
+pub fn inline_header(open: usize, lang: &Lang) -> String {
+    format!(
+        "=== {} ===",
+        lang.t(
+            &format!("Inline Threads ({open} Open)"),
+            &format!("行内讨论（{open} 条进行中）"),
+        )
+    )
+}
+
+/// One-line gate verdict for dashboards.
+pub fn gate_line(threads: usize, reviews: usize, color: bool, lang: &Lang) -> String {
+    let ok = threads == 0 && reviews == 0;
+    let (icon, c, label) = if ok {
+        ("✅", GREEN, lang.t("Gate: PASS", "门禁：放行"))
+    } else {
+        ("⛔", RED, lang.t("Gate: BLOCKED", "门禁：拦截"))
+    };
+    let mut parts = Vec::new();
+    if threads > 0 {
+        parts.push(
+            lang.t(
+                &format!("{threads} blocking thread(s)"),
+                &format!("{threads} 条 blocking 批注"),
+            )
+            .to_string(),
+        );
+    }
+    if reviews > 0 {
+        parts.push(
+            lang.t(
+                &format!("{reviews} agent(s) requesting changes"),
+                &format!("{reviews} 位 Agent 仍为 request-changes"),
+            )
+            .to_string(),
+        );
+    }
+    if parts.is_empty() {
+        parts.push(lang.t("nothing blocking", "没有阻塞项").to_string());
+    }
+    format!(
+        "{} {label} — {}",
+        paint(icon, Some(c), color),
+        parts.join(", ")
+    )
+}
+
+fn paint(text: &str, color: Option<&str>, on: bool) -> String {
+    match (on, color) {
+        (true, Some(c)) => format!("{c}{text}{RESET}"),
+        _ => text.to_string(),
+    }
 }
 
 #[cfg(test)]

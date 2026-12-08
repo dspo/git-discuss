@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::model::{Resolution, Severity};
+use crate::model::{Resolution, Severity, Verdict};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -68,6 +68,38 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         body_file: Option<PathBuf>,
     },
+    /// Edit a thread (th_…) or a comment (cm_…) in place; the revision history is kept in the log
+    Edit {
+        /// Thread id or comment id (or unique prefix)
+        #[arg(value_name = "THREAD|COMMENT")]
+        target: String,
+        #[arg(long, value_name = "NAME")]
+        agent: String,
+        /// New severity (threads only)
+        #[arg(long, value_enum)]
+        severity: Option<Severity>,
+        #[arg(long, value_name = "TEXT", conflicts_with = "body_file")]
+        body: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        body_file: Option<PathBuf>,
+        /// Edit somebody else's message (default: only the author may edit)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Publish a top-level verdict + summary for an agent (request-changes blocks the gate)
+    Review {
+        #[arg(long, value_name = "NAME")]
+        agent: String,
+        #[arg(long, value_enum)]
+        verdict: Verdict,
+        #[arg(long, value_name = "TEXT", conflicts_with = "summary_file")]
+        summary: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        summary_file: Option<PathBuf>,
+        /// Extra thread(s) to associate with this review (the agent's OPEN threads are attached automatically)
+        #[arg(long = "thread", value_name = "THREAD")]
+        threads: Vec<String>,
+    },
     /// Close a thread with a resolution (resolved | wontfix)
     Close {
         #[arg(value_name = "THREAD")]
@@ -92,7 +124,7 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         body_file: Option<PathBuf>,
     },
-    /// List discussions (OPEN by default)
+    /// List discussions (OPEN by default), topped by the agents' sign-off matrix
     List {
         /// Include CLOSED and OUTDATED threads
         #[arg(long)]
@@ -100,7 +132,12 @@ pub enum Command {
         /// Only threads in this file
         #[arg(long, value_name = "PATH")]
         file: Option<String>,
+        /// Only threads where it is this agent's turn to speak (someone else replied last)
+        #[arg(long, value_name = "AGENT")]
+        awaiting_reply_from: Option<String>,
     },
+    /// Review dashboard: sign-off matrix, gate state and inline threads
+    Status,
     /// Render one thread with code context and history
     Show {
         /// Thread id (or unique prefix)

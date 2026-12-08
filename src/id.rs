@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford base32 (no I/L/O/U)
 
-/// Generate a short, readable thread id such as `th_01J9X8`.
+/// Generate a short, readable id such as `th_01J9X8`, `cm_01J9X9` or `rv_01J9XA`.
 ///
 /// Entropy comes from the OS random state (`RandomState`), the clock and the pid,
 /// mixed with splitmix64. `exists` lets the caller dodge collisions with ids already in the log.
-pub fn new_thread_id(exists: impl Fn(&str) -> bool) -> String {
+pub fn new_id(prefix: &str, exists: impl Fn(&str) -> bool) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -17,8 +17,8 @@ pub fn new_thread_id(exists: impl Fn(&str) -> bool) -> String {
     let mut seed =
         RandomState::new().build_hasher().finish() ^ nanos ^ (pid << 32) ^ (pid.rotate_left(17));
     loop {
-        let mut id = String::with_capacity(9);
-        id.push_str("th_");
+        let mut id = String::with_capacity(prefix.len() + 6);
+        id.push_str(prefix);
         for _ in 0..6 {
             seed = splitmix64(seed);
             id.push(ALPHABET[((seed >> 59) as usize) % 32] as char);
@@ -27,6 +27,10 @@ pub fn new_thread_id(exists: impl Fn(&str) -> bool) -> String {
             return id;
         }
     }
+}
+
+pub fn new_thread_id(exists: impl Fn(&str) -> bool) -> String {
+    new_id("th_", exists)
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -48,6 +52,10 @@ mod tests {
             let id = new_thread_id(|s| seen.contains(s));
             assert!(id.starts_with("th_") && id.len() == 9, "{id}");
             assert!(seen.insert(id));
+        }
+        for _ in 0..100 {
+            assert!(new_id("cm_", |_| false).starts_with("cm_"));
+            assert!(new_id("rv_", |_| false).starts_with("rv_"));
         }
     }
 }

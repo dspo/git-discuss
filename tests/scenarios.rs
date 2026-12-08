@@ -979,3 +979,676 @@ fn unicode_width(s: &str) -> usize {
         })
         .sum()
 }
+
+// ───────────────────────────── edit: revision with audit trail ─────────────────────────────
+
+/// Thread id from a "Created thread [th_XXXXXX] …" line.
+fn id_of(out: &str) -> String {
+    out.split('[')
+        .nth(1)
+        .expect("id in output")
+        .split(']')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn thread_id_by_body(repo: &TestRepo, body: &str) -> String {
+    let v = repo.json(&["list", "--all"]);
+    v["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["body"] == body)
+        .expect("thread with body")["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn edit_thread_body_and_severity_folds_into_state() {
+    let repo = TestRepo::new("edit-thread");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "hardcoded key",
+    ]));
+    repo.git_ok(&["add", "src/pay.rs"]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(1)
+    );
+
+    // 1. the author downgrades the finding: body + severity in one edit
+    let out = repo.gd_ok(&[
+        "edit",
+        &id,
+        "--agent",
+        "security",
+        "--severity",
+        "warning",
+        "--body",
+        "修正：仅在未配置 TLS 时有风险，降级为 warning。",
+    ]);
+    assert!(out.contains("severity blocking → warning"), "{out}");
+    let v = repo.json(&["list"]);
+    let t = &v["threads"][0];
+    assert_eq!(t["body"], "修正：仅在未配置 TLS 时有风险，降级为 warning。");
+    assert_eq!(t["severity"], "warning");
+    assert_eq!(t["edited"], true);
+    assert_eq!(t["edits"].as_array().unwrap().len(), 1);
+    assert_eq!(t["edits"][0]["agent"], "security");
+    // the gate reads the live severity
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(0)
+    );
+    // the log kept the original and appended the revision — nothing was rewritten
+    let events = repo.events();
+    assert_eq!(events[0]["body"], "hardcoded key");
+    assert_eq!(events[0]["severity"], "blocking");
+    let edit = events
+        .iter()
+        .find(|e| e["type"] == "edit")
+        .expect("edit event");
+    assert_eq!(edit["target"], id);
+    assert_eq!(edit["severity"], "warning");
+    assert_eq!(events.len(), 2);
+    // cards mark edited messages, `show` prints the trail
+    let list = repo.gd_ok(&["list"]);
+    assert!(list.contains("🤖 [security] (edited) 修正："), "{list}");
+    let show = repo.gd_ok(&["show", &id]);
+    assert!(
+        show.contains("edits:") && show.contains("by security: body →"),
+        "{show}"
+    );
+
+    // 2. severity-only edit back to blocking warns and gates again
+    let out = repo.gd_ok(&["edit", &id, "--agent", "security", "--severity", "blocking"]);
+    assert!(out.contains("now blocking"), "{out}");
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(1)
+    );
+    // SARIF follows the edited body
+    let doc: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo.discuss_dir().join("preview.sarif")).unwrap(),
+    )
+    .unwrap();
+    assert!(doc["runs"][0]["results"][0]["message"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("_(edited)_"));
+}
+
+#[test]
+fn edit_reply_by_comment_id() {
+    let repo = TestRepo::new("edit-reply");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&["add", "src/pay.rs:4", "--agent", "security", "--body", "x"]));
+    let out = repo.gd_ok(&["reply", &id, "--agent", "coder", "--body", "it's a mock"]);
+    assert!(out.contains("comment cm_"), "{out}");
+    let cid = out
+        .split("comment ")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(')')
+        .to_string();
+    assert!(cid.starts_with("cm_") && cid.len() == 9, "{cid}");
+    repo.gd_ok(&[
+        "edit",
+        &cid,
+        "--agent",
+        "coder",
+        "--body",
+        "it's a mock (edited)",
+    ]);
+    let v = repo.json(&["list"]);
+    let p = &v["threads"][0]["replies"][0];
+    assert_eq!(p["id"], cid);
+    assert_eq!(p["body"], "it's a mock (edited)");
+    assert_eq!(p["edited"], true);
+    assert_eq!(p["edits"][0]["agent"], "coder");
+    let list = repo.gd_ok(&["list"]);
+    assert!(
+        list.contains("│ │ 🤖 [coder] (edited) it's a mock (edited)"),
+        "{list}"
+    );
+    // severity does not apply to comments
+    let o = repo.gd(&["edit", &cid, "--agent", "coder", "--severity", "blocking"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        stderr(&o).contains("only applies to threads"),
+        "{}",
+        stderr(&o)
+    );
+    // prefix lookup works for comments too
+    repo.gd_ok(&[
+        "edit",
+        &cid[..6],
+        "--agent",
+        "coder",
+        "--body",
+        "prefix edit",
+    ]);
+    assert_eq!(
+        repo.json(&["list"])["threads"][0]["replies"][0]["body"],
+        "prefix edit"
+    );
+}
+
+#[test]
+fn edit_requires_author_or_force() {
+    let repo = TestRepo::new("edit-perm");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--body",
+        "audit opinion",
+    ]));
+    // a coder agent cannot tamper with the security agent's audit trail
+    let o = repo.gd(&["edit", &id, "--agent", "coder", "--body", "tampered"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        stderr(&o).contains("only the author (security) may edit"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(repo.json(&["list"])["threads"][0]["body"], "audit opinion");
+    // ... unless a human forces it (recorded with their agent name)
+    let out = repo.gd_ok(&[
+        "edit",
+        &id,
+        "--agent",
+        "human",
+        "--force",
+        "--body",
+        "human override",
+    ]);
+    assert!(out.contains("by human"), "{out}");
+    let v = repo.json(&["list"]);
+    assert_eq!(v["threads"][0]["body"], "human override");
+    assert_eq!(v["threads"][0]["edits"][0]["agent"], "human");
+    // nothing to edit / unknown target
+    assert_eq!(
+        repo.gd(&["edit", &id, "--agent", "security"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        repo.gd(&["edit", "th_NOPE", "--agent", "security", "--body", "x"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let o = repo.gd(&[
+        "edit", "cm_NOPE", "--agent", "security", "--body", "x", "--json",
+    ]);
+    assert!(
+        stdout(&o).contains("comment cm_NOPE not found"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+// ───────────────────────────── review: verdict + summary ─────────────────────────────
+
+#[test]
+fn review_request_changes_blocks_until_reapproved() {
+    let repo = TestRepo::new("review");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "硬编码密钥",
+    ]));
+    let out = repo.gd_ok(&[
+        "review",
+        "--agent",
+        "security",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "存在硬编码密钥隐患，修复后请通知我复审。",
+    ]);
+    assert!(
+        out.contains("REQUEST_CHANGES") && out.contains("1 thread(s) attached"),
+        "{out}"
+    );
+    // the agent's open threads are associated automatically
+    let st = repo.json(&["status"]);
+    assert_eq!(st["reviews"][0]["agent"], "security");
+    assert_eq!(st["reviews"][0]["verdict"], "request-changes");
+    assert_eq!(st["reviews"][0]["threads"][0], id);
+    assert_eq!(st["gate"]["ok"], false);
+    assert_eq!(st["gate"]["blocking_reviews"].as_array().unwrap().len(), 1);
+    // the dashboard counts every open blocking thread, staged or not
+    assert_eq!(st["gate"]["blocking_threads"].as_array().unwrap().len(), 1);
+
+    // the gate names both the inline thread and the reviewer
+    repo.git_ok(&["add", "src/pay.rs"]);
+    let o = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(o.status.code(), Some(1));
+    let text = stdout(&o);
+    assert!(text.contains("1 unresolved blocking thread(s) on staged files and 1 reviewer(s) still requesting changes!"), "{text}");
+    assert!(
+        text.contains(
+            "❌ [security] REQUEST_CHANGES — \"存在硬编码密钥隐患，修复后请通知我复审。\""
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("git discuss review --agent security --verdict approve"),
+        "{text}"
+    );
+
+    // closing the inline thread is not enough: the standing verdict still blocks
+    repo.gd_ok(&[
+        "close",
+        &id,
+        "--agent",
+        "coder",
+        "--resolution",
+        "resolved",
+        "--body",
+        "fixed",
+    ]);
+    let o = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stdout(&o).contains("1 reviewer(s) still requesting changes!"),
+        "{}",
+        stdout(&o)
+    );
+    // a comment review never changes the gate state
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "security",
+        "--verdict",
+        "comment",
+        "--summary",
+        "will re-check later",
+    ]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(1)
+    );
+    // hooks block the commit as well
+    assert!(!repo.git(&["commit", "-q", "-m", "wip"]).status.success());
+    assert_eq!(repo.git_ok(&["log", "--oneline"]).lines().count(), 1);
+
+    // the reviewer re-approves → gate lifted
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "security",
+        "--verdict",
+        "approve",
+        "--summary",
+        "LGTM",
+    ]);
+    let o = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    repo.git_ok(&["commit", "-q", "-m", "wip"]);
+    assert_eq!(repo.git_ok(&["log", "--oneline"]).lines().count(), 2);
+
+    // approve / approve-with-comments never block; another agent may still request changes
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "architect",
+        "--verdict",
+        "approve-with-comments",
+        "--summary",
+        "2 nits",
+    ]);
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "perf",
+        "--verdict",
+        "approve",
+        "--summary",
+        "fast enough",
+    ]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(0)
+    );
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "architect",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "reconsidered",
+    ]);
+    let v = repo.json_any(&["gate", "--mode", "commit"]);
+    assert_eq!(v["blocking_reviews"][0]["agent"], "architect");
+    assert_eq!(
+        repo.json(&["status"])["gate"]["blocking_reviews"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // review --json
+    let v: Value = serde_json::from_slice(
+        &repo
+            .gd(&[
+                "review",
+                "--agent",
+                "perf",
+                "--verdict",
+                "comment",
+                "--summary",
+                "note",
+                "--json",
+            ])
+            .stdout,
+    )
+    .unwrap();
+    assert!(v["id"].as_str().unwrap().starts_with("rv_"));
+    assert_eq!(v["gate_blocked"], true);
+    // validation
+    assert_eq!(
+        repo.gd(&[
+            "review",
+            "--agent",
+            "perf",
+            "--verdict",
+            "approve",
+            "--summary",
+            "  "
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        repo.gd(&["review", "--agent", "perf", "--verdict", "approve"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn review_blocks_merge_in_source_worktree() {
+    let repo = TestRepo::new("review-merge");
+    repo.gd_ok(&["init"]);
+    let base = repo.dir.parent().unwrap().to_path_buf();
+    let auth = base.join("wt-auth");
+    repo.git_ok(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/auth",
+        auth.to_str().unwrap(),
+    ]);
+    std::fs::write(auth.join("auth.rs"), "pub fn login() {}\n").unwrap();
+    // non-blocking inline nit + a blocking verdict
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "add",
+            "auth.rs:1",
+            "--agent",
+            "reviewer",
+            "--severity",
+            "nitpick",
+            "--body",
+            "docs please",
+        ],
+    );
+    repo.git_in_ok(&auth, &["add", "auth.rs"]);
+    repo.git_in_ok(&auth, &["commit", "-q", "-m", "auth"]);
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "review",
+            "--agent",
+            "reviewer",
+            "--verdict",
+            "request-changes",
+            "--summary",
+            "needs docs before merge",
+        ],
+    );
+    let merge = repo.git(&["merge", "--no-ff", "--no-edit", "feat/auth"]);
+    assert!(!merge.status.success());
+    let text = both(&merge);
+    assert!(
+        text.contains("Merge Blocked")
+            && text.contains("REQUEST_CHANGES — \"needs docs before merge\""),
+        "{text}"
+    );
+    let v = repo.json_any(&["gate", "--mode", "merge", "--source", "feat/auth"]);
+    assert_eq!(v["blocking_reviews"][0]["agent"], "reviewer");
+    assert_eq!(v["source"]["branch"], "feat/auth");
+    repo.git_ok(&["merge", "--abort"]);
+    repo.gd_in_ok(
+        &auth,
+        &[
+            "review",
+            "--agent",
+            "reviewer",
+            "--verdict",
+            "approve",
+            "--summary",
+            "ok now",
+        ],
+    );
+    repo.git_ok(&["merge", "--no-ff", "--no-edit", "feat/auth"]);
+    assert!(repo.dir.join("auth.rs").is_file());
+}
+
+// ───────────────────────────── status / list: sign-off matrix ─────────────────────────────
+
+#[test]
+fn status_and_list_render_the_signoff_matrix() {
+    let repo = TestRepo::new("matrix");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "硬编码密钥",
+    ]));
+    repo.gd_ok(&[
+        "edit",
+        &id,
+        "--agent",
+        "security",
+        "--body",
+        "禁止硬编码 Stripe 密钥，请改用环境变量读取。",
+    ]);
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "security",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "存在硬编码密钥隐患，修复后请通知我复审。",
+    ]);
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "architect",
+        "--verdict",
+        "approve",
+        "--summary",
+        "模块解耦合理，接口定义符合领域规范，LGTM！",
+    ]);
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "perf-bot",
+        "--verdict",
+        "approve-with-comments",
+        "--summary",
+        "整体性能达标，有 2 处小优化建议。",
+    ]);
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "pm",
+        "--verdict",
+        "comment",
+        "--summary",
+        "阶段性记录",
+    ]);
+    let st = repo.gd_ok(&["status"]);
+    assert!(
+        st.starts_with("=== Review Summary (Worktree: main) ==="),
+        "{st}"
+    );
+    // `[agent]` padded to the widest name, verdict in a 22-column field, then "summary"
+    let line = |icon: &str, agent: &str, verdict: &str, summary: &str| {
+        let pad = " ".repeat("architect".len() - agent.len() + 2);
+        format!("{icon} [{agent}]{pad}{verdict:<22}\"{summary}")
+    };
+    // (summaries longer than the 80-column budget end with `…`, so match prefixes)
+    assert!(
+        st.contains(&line("✅", "architect", "APPROVED", "模块解耦合理，接口")),
+        "{st}"
+    );
+    assert!(
+        st.contains(&line(
+            "❌",
+            "security",
+            "REQUEST_CHANGES",
+            "存在硬编码密钥隐患，修复后请通知我复审"
+        )),
+        "{st}"
+    );
+    assert!(
+        st.contains(&line(
+            "💬",
+            "perf-bot",
+            "APPROVE_WITH_COMMENTS",
+            "整体性能达标，有 2 处小优化建议。"
+        )),
+        "{st}"
+    );
+    assert!(
+        st.contains(&line("💬", "pm", "COMMENT", "阶段性记录")),
+        "{st}"
+    );
+    assert!(
+        st.contains("Gate: BLOCKED — 1 blocking thread(s), 1 agent(s) requesting changes"),
+        "{st}"
+    );
+    assert!(st.contains("=== Inline Threads (1 Open) ==="), "{st}");
+    assert!(st.contains("🤖 [security] (edited) 禁止硬编码"), "{st}");
+    // truncated matrix lines fill the 80-column budget (✅/❌ count as two columns in the crate)
+    let truncated: Vec<&str> = st
+        .lines()
+        .filter(|l| l.starts_with("✅") || l.starts_with("❌") || l.starts_with("💬"))
+        .filter(|l| l.ends_with('…'))
+        .collect();
+    assert!(!truncated.is_empty(), "{st}");
+    for line in truncated {
+        assert!(
+            (79..=80).contains(&unicode_width(line)),
+            "{line:?} = {}",
+            unicode_width(line)
+        );
+    }
+    // `list` carries the same header once reviews exist
+    let list = repo.gd_ok(&["list"]);
+    assert!(
+        list.starts_with("=== Review Summary (Worktree: main) ==="),
+        "{list}"
+    );
+    assert!(list.contains("=== Inline Threads (1 Open) ==="), "{list}");
+    let v = repo.json(&["list"]);
+    assert_eq!(v["reviews"].as_array().unwrap().len(), 4);
+    assert_eq!(v["worktree"], "main");
+    let v = repo.json(&["status"]);
+    assert_eq!(v["reviews"].as_array().unwrap().len(), 4);
+    assert_eq!(v["gate"]["ok"], false);
+    assert_eq!(v["threads"].as_array().unwrap().len(), 1);
+    // empty matrix when nothing was reviewed
+    let repo2 = TestRepo::new("matrix-empty");
+    let st = repo2.gd_ok(&["status"]);
+    assert!(
+        st.contains("(no reviews yet)") && st.contains("Gate: PASS"),
+        "{st}"
+    );
+    assert!(
+        !repo2.gd_ok(&["list"]).contains("Review Summary"),
+        "list stays plain without reviews"
+    );
+}
+
+#[test]
+fn list_awaiting_reply_from_filters_whose_turn_it_is() {
+    let repo = TestRepo::new("awaiting");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    repo.gd_ok(&["add", "src/pay.rs:4", "--agent", "security", "--body", "q1"]);
+    repo.gd_ok(&["add", "src/pay.rs:1", "--agent", "security", "--body", "q2"]);
+    let id_q1 = thread_id_by_body(&repo, "q1");
+    let id_q2 = thread_id_by_body(&repo, "q2");
+    assert_eq!(
+        repo.json(&["list", "--awaiting-reply-from", "security"])["total"],
+        0,
+        "nobody replied yet"
+    );
+    repo.gd_ok(&["reply", &id_q1, "--agent", "coder", "--body", "a1"]);
+    let v = repo.json(&["list", "--awaiting-reply-from", "security"]);
+    assert_eq!(v["total"], 1, "{v}");
+    assert_eq!(v["threads"][0]["id"], id_q1);
+    assert_eq!(
+        repo.json(&["list", "--awaiting-reply-from", "coder"])["total"],
+        0,
+        "coder spoke last"
+    );
+    assert_eq!(
+        repo.json(&["list", "--awaiting-reply-from", "architect"])["total"],
+        0,
+        "never took part"
+    );
+    repo.gd_ok(&["reply", &id_q1, "--agent", "security", "--body", "r2"]);
+    assert_eq!(
+        repo.json(&["list", "--awaiting-reply-from", "coder"])["total"],
+        1
+    );
+    assert_eq!(
+        repo.json(&["list", "--awaiting-reply-from", "security"])["total"],
+        0
+    );
+    assert!(repo
+        .gd_ok(&["list", "--awaiting-reply-from", "coder"])
+        .contains("src/pay.rs:4"));
+    let _ = id_q2;
+}

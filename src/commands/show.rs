@@ -19,6 +19,25 @@ pub fn run(ctx: &Ctx, thread: &str) -> Result<i32> {
     if let Some(head) = &t.head {
         println!("{} {}", dim(ctx, "head:"), head);
     }
+    // Revision trail: the log keeps every edit; show what each one changed.
+    if !t.edits.is_empty() {
+        println!("{}", dim(ctx, "edits:"));
+        for e in &t.edits {
+            println!("  {} {}", e.ts, describe_edit(e));
+        }
+    }
+    for (i, p) in t.replies.iter().enumerate() {
+        for e in &p.edits {
+            let id = p.id.clone().unwrap_or_else(|| format!("#{}", i + 2));
+            println!(
+                "{} {} {} {}",
+                dim(ctx, "edits:"),
+                dim(ctx, &id),
+                e.ts,
+                describe_edit(e)
+            );
+        }
+    }
     if !t.history.is_empty() {
         println!("{}", dim(ctx, "history:"));
         for h in &t.history {
@@ -46,6 +65,17 @@ pub fn run(ctx: &Ctx, thread: &str) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn describe_edit(e: &crate::model::EditRecord) -> String {
+    let mut parts = Vec::new();
+    if let Some(b) = &e.body {
+        parts.push(format!("body → {:?}", b.replace('\n', " ")));
+    }
+    if let Some(s) = e.severity {
+        parts.push(format!("severity → {}", s.label()));
+    }
+    format!("by {}: {}", e.agent, parts.join(", "))
 }
 
 fn short(blob: &str) -> String {

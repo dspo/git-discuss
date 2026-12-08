@@ -115,8 +115,9 @@ fn result(t: &Thread) -> Value {
 /// GitHub-flavoured Markdown rendering of the whole thread (shown in SARIF hover cards).
 pub fn thread_markdown(t: &Thread) -> String {
     let mut md = String::new();
+    let edited = if t.edited { " _(edited)_" } else { "" };
     md.push_str(&format!(
-        "**🤖 [{}]** ({})  \n",
+        "**🤖 [{}]** ({}){edited}  \n",
         t.author,
         t.severity.label()
     ));

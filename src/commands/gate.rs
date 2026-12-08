@@ -1,7 +1,8 @@
 //! `gate --mode commit|merge` — the commit/merge gate.
 //!
-//! Commit gate: OPEN blocking threads anchored in staged files.
-//! Merge gate: OPEN blocking threads left in the worktree that holds the merge source.
+//! Pass condition (both must hold):
+//!   1. no OPEN `blocking` inline threads (staged files for commit, the source worktree for merge);
+//!   2. no agent whose *latest decisive* review is `request-changes`.
 //!
 //! Git runs `pre-merge-commit` *before* writing `MERGE_HEAD`, so the merge source is
 //! identified by content: the auto-merged tree (`AUTO_MERGE` / index) must equal
@@ -11,10 +12,10 @@
 use std::path::Path;
 
 use crate::cli::Mode;
-use crate::commands::{gating_threads, load_state, print_card, Ctx};
+use crate::commands::{gating_reviews, gating_threads, load_state, print_card, Ctx};
 use crate::error::{Error, Result};
 use crate::git::{self, Worktree};
-use crate::model::Thread;
+use crate::model::{Review, Thread};
 use crate::store::Store;
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,19 @@ pub struct MergeSource {
     pub worktree: Worktree,
     pub branch: String,
     pub detected_via: &'static str,
+}
+
+/// What blocks the gate right now.
+#[derive(Debug, Default)]
+pub struct Blocked<'a> {
+    pub threads: Vec<&'a Thread>,
+    pub reviews: Vec<&'a Review>,
+}
+
+impl Blocked<'_> {
+    fn is_empty(&self) -> bool {
+        self.threads.is_empty() && self.reviews.is_empty()
+    }
 }
 
 pub fn run(ctx: &Ctx, mode: Mode, source: Option<&str>, strict: bool, quiet: bool) -> Result<i32> {
@@ -35,21 +49,17 @@ fn commit_gate(ctx: &Ctx, strict: bool, quiet: bool) -> Result<i32> {
     let state = load_state(&ctx.repo, &ctx.store)?;
     let root = ctx.repo.work_tree()?.to_path_buf();
     let staged = git::staged_files(&root)?;
-    let blocking = gating_threads(&state.threads, Some(&staged), strict);
+    let blocked = Blocked {
+        threads: gating_threads(&state.threads, Some(&staged), strict),
+        reviews: gating_reviews(&state.threads),
+    };
     let code = report(
         ctx,
         "commit",
         quiet,
-        &blocking,
+        &blocked,
         None,
-        |n| {
-            ctx.lang
-                .t(
-                    &format!("Commit Blocked: {n} unresolved blocking thread(s) on staged files!"),
-                    &format!("Commit Blocked: 存在 {n} 条未解决的 blocking 批注！"),
-                )
-                .to_string()
-        },
+        |n_threads, n_reviews| commit_blocked_msg(ctx, n_threads, n_reviews, "on staged files"),
         || {
             ctx.lang
                 .t(
@@ -79,7 +89,7 @@ fn merge_gate(ctx: &Ctx, source: Option<&str>, strict: bool, quiet: bool) -> Res
     };
     let Some(src) = src else {
         if ctx.json {
-            print_json("merge", &[], true, None)?;
+            print_json("merge", &Blocked::default(), None)?;
         } else if !quiet {
             println!(
                 "{}",
@@ -98,22 +108,23 @@ fn check_merge_source(ctx: &Ctx, src: &MergeSource, strict: bool, quiet: bool) -
     let src_repo = crate::git::Repo::discover_from(&src.worktree.path, None)?;
     let src_store = Store::open(&src_repo, false)?;
     let state = load_state(&src_repo, &src_store)?;
-    let blocking = gating_threads(&state.threads, None, strict);
+    let blocked = Blocked {
+        threads: gating_threads(&state.threads, None, strict),
+        reviews: gating_reviews(&state.threads),
+    };
     let path = src.worktree.path.display().to_string();
     let branch = src.branch.clone();
     report(
         ctx,
         "merge",
         quiet,
-        &blocking,
+        &blocked,
         Some(src),
-        |n| {
-            ctx.lang
-                .t(
-                    &format!("Merge Blocked: worktree `{path}` ({branch}) still has {n} open blocking thread(s)!"),
-                    &format!("Merge Blocked: 分支 {branch} 的 worktree（{path}）残留 {n} 条 OPEN blocking 批注！"),
-                )
-                .to_string()
+        |n_threads, n_reviews| {
+            let scope_en = format!("in worktree `{path}` ({branch})");
+            let scope_zh = format!("worktree `{path}`（{branch}）");
+            let scope = ctx.lang.t(&scope_en, &scope_zh);
+            blocked_msg(ctx, "Merge", n_threads, n_reviews, scope)
         },
         || {
             ctx.lang
@@ -130,59 +141,109 @@ fn check_merge_source(ctx: &Ctx, src: &MergeSource, strict: bool, quiet: bool) -
     )
 }
 
+fn commit_blocked_msg(ctx: &Ctx, n_threads: usize, n_reviews: usize, scope: &str) -> String {
+    blocked_msg(ctx, "Commit", n_threads, n_reviews, scope)
+}
+
+/// "X Blocked: …" in both languages, mentioning only the parts that apply.
+fn blocked_msg(ctx: &Ctx, verb: &str, n_threads: usize, n_reviews: usize, scope: &str) -> String {
+    let zh_verb = if verb == "Merge" { "Merge" } else { "Commit" };
+    let mut parts_en = Vec::new();
+    let mut parts_zh = Vec::new();
+    if n_threads > 0 {
+        parts_en.push(format!("{n_threads} unresolved blocking thread(s) {scope}"));
+        parts_zh.push(format!("存在 {n_threads} 条未解决的 blocking 批注"));
+    }
+    if n_reviews > 0 {
+        parts_en.push(format!("{n_reviews} reviewer(s) still requesting changes"));
+        parts_zh.push(format!(
+            "{n_reviews} 位评审者的最新结论仍为 request-changes"
+        ));
+    }
+    let sep = ctx.lang.t(" and ", "，");
+    format!(
+        "{zh_verb} Blocked: {}!",
+        ctx.lang.t(&parts_en.join(sep), &parts_zh.join(sep))
+    )
+}
+
 fn report(
     ctx: &Ctx,
     mode: &str,
     quiet: bool,
-    blocking: &[&Thread],
+    blocked: &Blocked,
     source: Option<&MergeSource>,
-    blocked_msg: impl Fn(usize) -> String,
+    blocked_msg: impl Fn(usize, usize) -> String,
     passed_msg: impl FnOnce() -> String,
 ) -> Result<i32> {
     if ctx.json {
-        print_json(mode, blocking, blocking.is_empty(), source)?;
-        return Ok(if blocking.is_empty() { 0 } else { 1 });
+        print_json(mode, blocked, source)?;
+        return Ok(if blocked.is_empty() { 0 } else { 1 });
     }
-    if blocking.is_empty() {
+    if blocked.is_empty() {
         if !quiet {
             println!("✅ {}", passed_msg());
         }
         return Ok(0);
     }
-    println!("❌ {}", blocked_msg(blocking.len()));
-    for t in blocking {
+    println!(
+        "❌ {}",
+        blocked_msg(blocked.threads.len(), blocked.reviews.len())
+    );
+    // Sign-off wall: the agents that still request changes.
+    for r in &blocked.reviews {
+        println!(
+            "  ❌ [{}] {} — \"{}\"",
+            r.agent,
+            r.verdict.label(),
+            r.summary.replace('\n', " ")
+        );
+    }
+    if !blocked.reviews.is_empty() && !blocked.threads.is_empty() {
+        println!();
+    }
+    for t in &blocked.threads {
         println!();
         print_card(ctx, t);
     }
-    let first = blocking[0];
     println!();
-    println!(
-        "{}",
-        ctx.lang.t(
-            &format!(
-                "Resolve with `git discuss close {} --agent <name>` / `git discuss reply {} --agent <name> --body \"...\"`, or bypass once with `--no-verify`.",
-                first.id, first.id
-            ),
-            &format!(
-                "可执行 `git discuss close {} --agent <name>` 或 `git discuss reply {} --agent <name> --body \"...\"` 解决后重试；`--no-verify` 可临时跳过门禁。",
-                first.id, first.id
-            ),
-        )
-    );
+    println!("{}", hints(ctx, blocked));
     Ok(1)
 }
 
-fn print_json(
-    mode: &str,
-    blocking: &[&Thread],
-    ok: bool,
-    source: Option<&MergeSource>,
-) -> Result<()> {
-    let items: Vec<serde_json::Value> = blocking.iter().map(|t| t.to_json()).collect();
+fn hints(ctx: &Ctx, blocked: &Blocked) -> String {
+    let mut hints = Vec::new();
+    if let Some(t) = blocked.threads.first() {
+        hints.push(ctx.lang.t(
+            &format!("resolve inline threads with `git discuss close {} --agent <name>` or `git discuss reply {} --agent <name> --body \"...\"`", t.id, t.id),
+            &format!("行内讨论可用 `git discuss close {} --agent <name>` 或 `git discuss reply {} --agent <name> --body \"...\"` 解决", t.id, t.id),
+        ).to_string());
+    }
+    if let Some(r) = blocked.reviews.first() {
+        hints.push(ctx.lang.t(
+            &format!("clear request-changes with `git discuss review --agent {} --verdict approve --summary \"...\"`", r.agent),
+            &format!("request-changes 需由原评审者重新表态：`git discuss review --agent {} --verdict approve --summary \"...\"`", r.agent),
+        ).to_string());
+    }
+    hints.push(
+        ctx.lang
+            .t(
+                "bypass once with `--no-verify`.",
+                "`--no-verify` 可临时跳过门禁。",
+            )
+            .to_string(),
+    );
+    hints.join("\n")
+}
+
+fn print_json(mode: &str, blocked: &Blocked, source: Option<&MergeSource>) -> Result<()> {
+    let threads: Vec<serde_json::Value> = blocked.threads.iter().map(|t| t.to_json()).collect();
+    let reviews: Vec<serde_json::Value> = blocked.reviews.iter().map(|r| r.to_json()).collect();
     let mut doc = serde_json::json!({
         "mode": mode,
-        "ok": ok,
-        "blocking": items,
+        "ok": blocked.is_empty(),
+        "blocking": threads,
+        "blocking_reviews": reviews,
     });
     if let Some(s) = source {
         doc["source"] = serde_json::json!({
@@ -324,4 +385,17 @@ fn merge_tree_matches(root: &Path, head: &str, candidate: &Worktree, target: &st
                 .unwrap_or(false)
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blocking_verdicts_only() {
+        use crate::model::Verdict;
+        assert!(Verdict::RequestChanges.is_blocking());
+        assert!(!Verdict::Approve.is_blocking());
+        assert!(!Verdict::ApproveWithComments.is_blocking());
+        assert!(!Verdict::Comment.is_blocking());
+        assert!(!Verdict::Comment.is_decisive());
+    }
 }

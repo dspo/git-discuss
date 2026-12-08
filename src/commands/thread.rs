@@ -7,7 +7,7 @@ use crate::anchor::{blob_sha1, lines_of};
 use crate::commands::{commit_event, load_state, Ctx};
 use crate::error::{Error, Result};
 use crate::git;
-use crate::id::new_thread_id;
+use crate::id::{new_id, new_thread_id};
 use crate::model::{replay, Anchor, Event, Resolution, Severity, Status};
 use crate::time::now_iso;
 
@@ -134,17 +134,25 @@ pub fn reply(ctx: &Ctx, thread: &str, agent: &str, body: &str) -> Result<i32> {
     }
     let id = t.id.clone();
     let floor = t.post_count() + 2;
+    let comment = new_id("cm_", |c| state.threads.id_exists(c));
     commit_event(
         ctx,
         Event::Reply {
             seq: state.next_seq,
             ts: now_iso(),
             thread: id.clone(),
+            comment_id: Some(comment.clone()),
             agent: agent.trim().to_string(),
             body: body.trim().to_string(),
         },
     )?;
-    finish(ctx, &id, agent, floor, "reply")
+    finish(
+        ctx,
+        &id,
+        agent,
+        format!("floor #{floor}, comment {comment}"),
+        "reply",
+    )
 }
 
 pub fn close(
@@ -173,6 +181,7 @@ pub fn close(
             seq: state.next_seq,
             ts: now_iso(),
             thread: id.clone(),
+            comment_id: Some(new_id("cm_", |c| state.threads.id_exists(c))),
             agent: agent.trim().to_string(),
             resolution,
             body: normalized(body),
@@ -217,6 +226,7 @@ pub fn reopen(ctx: &Ctx, thread: &str, agent: &str, body: &str) -> Result<i32> {
             seq: state.next_seq,
             ts: now_iso(),
             thread: id.clone(),
+            comment_id: Some(new_id("cm_", |c| state.threads.id_exists(c))),
             agent: agent.trim().to_string(),
             body: normalized(body),
             reanchor,
@@ -241,6 +251,7 @@ fn finish(
     what: impl std::fmt::Display,
     verb: &str,
 ) -> Result<i32> {
+    let what = what.to_string();
     let state = load_state(&ctx.repo, &ctx.store)?;
     let t = state
         .threads
@@ -254,8 +265,8 @@ fn finish(
         "reply" => ctx
             .lang
             .t(
-                &format!("Replied to [{id}] as {agent} (floor #{what})"),
-                &format!("已回复 [{id}]（{agent}，第 {what} 楼）"),
+                &format!("Replied to [{id}] as {agent} ({what})"),
+                &format!("已回复 [{id}]（{agent}，{}）", what_zh_reply(&what)),
             )
             .to_string(),
         _ => {
@@ -270,6 +281,15 @@ fn finish(
     };
     println!("{msg}");
     Ok(0)
+}
+
+fn what_zh_reply(what: &str) -> String {
+    match what.split_once(", comment ") {
+        Some((floor, comment)) => {
+            format!("{} 楼，评论 {comment}", floor.trim_start_matches("floor #"))
+        }
+        None => what.to_string(),
+    }
 }
 
 fn what_zh(what: &str) -> String {

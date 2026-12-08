@@ -1,12 +1,15 @@
 //! Command implementations.
 
+pub mod edit;
 pub mod gate;
 pub mod hook;
 pub mod init;
 pub mod list;
 pub mod reconcile;
+pub mod review;
 pub mod sarif;
 pub mod show;
+pub mod status;
 pub mod thread;
 
 use std::fs;
@@ -16,7 +19,7 @@ use crate::cli::{Command, HookKind};
 use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::lang::Lang;
-use crate::model::{Event, Severity, Status, Thread, Threads};
+use crate::model::{Event, Review, Severity, Status, Thread, Threads};
 use crate::reconcile::{ReconcileSummary, Reconciler};
 use crate::render::Renderer;
 use crate::store::Store;
@@ -45,6 +48,8 @@ pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> 
             | Command::Reply { .. }
             | Command::Close { .. }
             | Command::Reopen { .. }
+            | Command::Edit { .. }
+            | Command::Review { .. }
     );
     let store = Store::open(&repo, creating)?;
     let ctx = Ctx {
@@ -95,7 +100,40 @@ pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> 
             body,
             body_file,
         } => thread::reopen(&ctx, thread, agent, &take_body(body, body_file, false)?),
-        Command::List { all, file } => list::run(&ctx, *all, file.as_deref()),
+        Command::Edit {
+            target,
+            agent,
+            severity,
+            body,
+            body_file,
+            force,
+        } => edit::run(
+            &ctx,
+            target,
+            agent,
+            *severity,
+            take_body(body, body_file, false)?,
+            *force,
+        ),
+        Command::Review {
+            agent,
+            verdict,
+            summary,
+            summary_file,
+            threads,
+        } => review::run(
+            &ctx,
+            agent,
+            *verdict,
+            &take_body(summary, summary_file, true)?,
+            threads,
+        ),
+        Command::List {
+            all,
+            file,
+            awaiting_reply_from,
+        } => list::run(&ctx, *all, file.as_deref(), awaiting_reply_from.as_deref()),
+        Command::Status => status::run(&ctx),
         Command::Show { thread } => show::run(&ctx, thread),
         Command::Gate {
             mode,
@@ -140,6 +178,15 @@ pub fn read_code(repo: &Repo, t: &Thread) -> Option<Vec<String>> {
     )
 }
 
+/// Short name of the current worktree for headers (directory name of the work tree root).
+pub fn worktree_name(repo: &Repo) -> String {
+    repo.work_tree
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bare".to_string())
+}
+
 /// Print a card (no code context) for gate output.
 pub fn print_card(ctx: &Ctx, t: &Thread) {
     let r = Renderer::new(ctx.color);
@@ -176,6 +223,11 @@ pub fn sort_threads(v: &mut Vec<&Thread>) {
             .then(a.anchor.start.cmp(&b.anchor.start))
             .then(a.created_at.cmp(&b.created_at))
     });
+}
+
+/// Standing `request-changes` verdicts — the second half of the gate.
+pub fn gating_reviews(threads: &Threads) -> Vec<&Review> {
+    threads.blocking_reviews()
 }
 
 /// Build the list of threads that gate a commit/merge.
