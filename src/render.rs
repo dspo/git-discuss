@@ -35,14 +35,6 @@ impl Renderer {
         }
     }
 
-    fn status_color(status: Status) -> &'static str {
-        match status {
-            Status::Open => GREEN,
-            Status::Closed => CYAN,
-            Status::Outdated => DIM,
-        }
-    }
-
     /// Render a thread card. `code` holds the current file lines (1-based indexing via `ln - 1`).
     pub fn card(
         &self,
@@ -121,6 +113,19 @@ impl Renderer {
         line.push_str(&" ".repeat(pad));
         line.push_str(" │\n");
         line
+    }
+
+    /// Boxed content line for callers outside the card layout (review cards).
+    pub fn content_line_public(&self, segments: &[(String, Option<&str>)]) -> String {
+        self.content_line(segments)
+    }
+
+    pub fn status_color(status: Status) -> &'static str {
+        match status {
+            Status::Open => GREEN,
+            Status::Closed => CYAN,
+            Status::Outdated => DIM,
+        }
     }
 
     fn paint_segments(&self, segments: &[(String, Option<&str>)]) -> String {
@@ -257,6 +262,69 @@ pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
         }
         out.push(line.trim_end().to_string());
     }
+    out
+}
+
+/// A review session: metadata, the full summary, and the threads it was published with.
+pub fn review_card(
+    r: &Review,
+    superseded_by: Option<&Review>,
+    threads: &[&Thread],
+    color: bool,
+    lang: &Lang,
+) -> String {
+    let rd = Renderer { width: 80, color };
+    let title = format!(
+        " {} ",
+        lang.t(&format!("Review {}", r.id), &format!("评审 {}", r.id))
+    );
+    let mut out = format!(
+        "╭─{}{}─╮\n",
+        paint(&title, Some(BOLD), color),
+        "─".repeat(76usize.saturating_sub(title.width()))
+    );
+    let verdict_color = match r.verdict {
+        Verdict::Approve => GREEN,
+        Verdict::ApproveWithComments => CYAN,
+        Verdict::RequestChanges => RED,
+        Verdict::Comment => DIM,
+    };
+    let mut meta: Vec<(String, Option<&str>)> = vec![
+        (format!("{} ", lang.t("agent", "评审者")), Some(DIM)),
+        (r.agent.clone(), None),
+        (format!("   {} ", lang.t("verdict", "结论")), Some(DIM)),
+        (r.verdict.label().to_string(), Some(verdict_color)),
+    ];
+    if let Some(s) = superseded_by {
+        meta.push((
+            format!("   {} ", lang.t("superseded by", "已被取代")),
+            Some(DIM),
+        ));
+        meta.push((format!("{} → {}", s.id, s.verdict.label()), None));
+    }
+    out.push_str(&rd.content_line_public(&meta));
+    out.push_str(&rd.content_line_public(&[
+        (format!("{} ", lang.t("time", "时间")), Some(DIM)),
+        (r.ts.clone(), None),
+        (format!("   {} ", lang.t("threads", "关联线程")), Some(DIM)),
+        (threads.len().to_string(), None),
+    ]));
+    out.push_str(&format!("├{}┤\n", "─".repeat(78)));
+    for para in wrap_text(&r.summary, 76) {
+        out.push_str(&rd.content_line_public(&[(para, None)]));
+    }
+    if !threads.is_empty() {
+        out.push_str(&format!("├{}┤\n", "─".repeat(78)));
+        for t in threads {
+            let sc = Renderer::status_color(t.status);
+            out.push_str(&rd.content_line_public(&[
+                (format!("{}  {:<28} ", t.id, t.location()), None),
+                (format!("[{}]", t.severity.label()), Some(DIM)),
+                (format!(" [{}]", t.status.label()), Some(sc)),
+            ]));
+        }
+    }
+    out.push_str(&format!("╰{}╯\n", "─".repeat(78)));
     out
 }
 

@@ -1,13 +1,25 @@
-//! `show` — one thread with surrounding code and its reconcile history.
+//! `show` — one thread (with surrounding code and its reconcile history) or one review session.
 
 use crate::commands::{load_state, read_code, Ctx};
 use crate::error::Result;
-use crate::model::Outcome;
+use crate::model::{Outcome, Review};
 use crate::render::Renderer;
 
-pub fn run(ctx: &Ctx, thread: &str) -> Result<i32> {
+pub fn run(ctx: &Ctx, id: &str) -> Result<i32> {
     let state = load_state(&ctx.repo, &ctx.store)?;
-    let t = state.threads.find(thread)?;
+    // `rv_…` (or a prefix of one) addresses a review session instead of a thread.
+    let review = if id.to_ascii_lowercase().starts_with("rv_") {
+        Some(state.threads.find_review(id)?)
+    } else {
+        match state.threads.find(id) {
+            Ok(_) => None,
+            Err(_) => state.threads.find_review(id).ok(),
+        }
+    };
+    if let Some(r) = review {
+        return show_review(ctx, &state.threads, r);
+    }
+    let t = state.threads.find(id)?;
     if ctx.json {
         let mut v = t.to_json();
         v["history"] = serde_json::to_value(&t.history)?;
@@ -75,6 +87,57 @@ fn describe_edit(e: &crate::model::EditRecord) -> String {
         parts.push(format!("severity → {}", s.label()));
     }
     format!("by {}: {}", e.agent, parts.join(", "))
+}
+
+fn show_review(ctx: &Ctx, threads: &crate::model::Threads, r: &Review) -> Result<i32> {
+    let superseded = threads.superseded_by(r);
+    let associated: Vec<&crate::model::Thread> =
+        r.threads.iter().filter_map(|id| threads.get(id)).collect();
+    if ctx.json {
+        let mut v = r.to_json();
+        v["standing"] = serde_json::json!(superseded.is_none());
+        v["superseded_by"] = match superseded {
+            Some(s) => serde_json::json!({ "id": s.id, "verdict": s.verdict, "ts": s.ts }),
+            None => serde_json::Value::Null,
+        };
+        v["threads"] =
+            serde_json::to_value(associated.iter().map(|t| t.to_json()).collect::<Vec<_>>())?;
+        v["agent_reviews"] = serde_json::to_value(
+            threads
+                .reviews
+                .iter()
+                .filter(|x| x.agent == r.agent)
+                .map(|x| serde_json::json!({ "id": x.id, "verdict": x.verdict, "ts": x.ts }))
+                .collect::<Vec<_>>(),
+        )?;
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
+    print!(
+        "{}",
+        crate::render::review_card(r, superseded, &associated, ctx.color, ctx.lang)
+    );
+    // The same agent's other verdicts, for context (what came before / after).
+    let others: Vec<&Review> = threads
+        .reviews
+        .iter()
+        .filter(|x| x.agent == r.agent && x.id != r.id)
+        .collect();
+    if !others.is_empty() {
+        println!(
+            "{}",
+            dim(
+                ctx,
+                &ctx.lang
+                    .t("other reviews by this agent:", "该 Agent 的其他评审：")
+                    .to_string()
+            )
+        );
+        for x in others {
+            println!("  {} {} {}", x.id, x.verdict.label(), x.ts);
+        }
+    }
+    Ok(0)
 }
 
 fn range(start: usize, end: usize) -> String {

@@ -2343,3 +2343,86 @@ fn show_history_prints_the_full_shifted_range() {
         "{show}"
     );
 }
+
+#[test]
+fn show_review_by_id_including_superseded_ones() {
+    let repo = TestRepo::new("show-review");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "sec",
+        "--severity",
+        "blocking",
+        "--body",
+        "x",
+    ]));
+    let out = repo.gd_ok(&[
+        "review",
+        "--agent",
+        "sec",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "first pass\n\nline 2 of summary",
+    ]);
+    let rv = out
+        .split('[')
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap()
+        .to_string();
+    repo.gd_ok(&[
+        "review",
+        "--agent",
+        "sec",
+        "--verdict",
+        "approve",
+        "--summary",
+        "second pass",
+    ]);
+
+    // the superseded request-changes is still addressable, with its threads and successor
+    let show = repo.gd_ok(&["show", &rv]);
+    assert!(show.contains(&format!("Review {rv}")), "{show}");
+    assert!(
+        show.contains("REQUEST_CHANGES") && show.contains("superseded by"),
+        "{show}"
+    );
+    assert!(
+        show.contains("first pass") && show.contains("line 2 of summary"),
+        "{show}"
+    );
+    assert!(
+        show.contains(&format!("{id}  src/pay.rs:4")) && show.contains("[OPEN]"),
+        "{show}"
+    );
+    assert!(
+        show.contains("other reviews by this agent") && show.contains("APPROVED"),
+        "{show}"
+    );
+    for line in show.lines().filter(|l| {
+        l.starts_with('│') || l.starts_with('╭') || l.starts_with('├') || l.starts_with('╰')
+    }) {
+        assert_eq!(unicode_width(line), 80, "{line:?}");
+    }
+    let v = repo.json(&["show", &rv]);
+    assert_eq!(v["verdict"], "request-changes");
+    assert_eq!(v["standing"], false);
+    assert_eq!(v["superseded_by"]["verdict"], "approve");
+    assert_eq!(v["threads"][0]["id"], id);
+    assert_eq!(v["agent_reviews"].as_array().unwrap().len(), 2);
+    // prefix lookup, and the standing one reports no successor
+    assert!(repo.gd_ok(&["show", &rv[..6]]).contains("first pass"));
+    let v = repo.json(&["show", &rv[..6]]);
+    assert!(!v["superseded_by"].is_null());
+    let standing = v["superseded_by"]["id"].as_str().unwrap().to_string();
+    let v = repo.json(&["show", &standing]);
+    assert_eq!(v["standing"], true);
+    assert!(v["superseded_by"].is_null());
+    assert_eq!(repo.gd(&["show", "rv_NOPE"]).status.code(), Some(2));
+}

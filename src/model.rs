@@ -483,6 +483,43 @@ impl Threads {
         }
     }
 
+    /// Find a review (any age, superseded or standing) by id or unique prefix.
+    pub fn find_review(&self, id_or_prefix: &str) -> Result<&Review> {
+        if let Some(r) = self
+            .reviews
+            .iter()
+            .find(|r| r.id.eq_ignore_ascii_case(id_or_prefix))
+        {
+            return Ok(r);
+        }
+        let needle = id_or_prefix.to_ascii_lowercase();
+        let matches: Vec<&Review> = self
+            .reviews
+            .iter()
+            .filter(|r| r.id.to_ascii_lowercase().starts_with(&needle))
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0]),
+            0 => Err(Error::new(format!("review {id_or_prefix} not found"))),
+            n => Err(Error::new(format!(
+                "review prefix {id_or_prefix} is ambiguous ({n} matches)"
+            ))),
+        }
+    }
+
+    /// The review that replaced `r` as its agent's standing verdict, if any.
+    pub fn superseded_by(&self, r: &Review) -> Option<&Review> {
+        let standing = self
+            .standing_reviews()
+            .into_iter()
+            .find(|s| s.agent == r.agent)?;
+        if standing.id != r.id && standing.ts > r.ts {
+            Some(standing)
+        } else {
+            None
+        }
+    }
+
     /// Whether any thread, comment or review already uses `id`.
     pub fn id_exists(&self, id: &str) -> bool {
         self.list
