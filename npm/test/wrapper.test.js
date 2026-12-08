@@ -122,7 +122,11 @@ test('musl is detected automatically on Linux (Alpine), overridable via GIT_DISC
   assert.equal(platform.detectLibc('linux', {}, glibcReport, noFiles), 'glibc');
   assert.equal(platform.detectLibc('linux', {}, muslReport, noFiles), 'glibc', 'no glibc info, probe misses → glibc');
   assert.equal(platform.detectLibc('linux', {}, muslReport, alpine), 'musl', 'Alpine probe hit → musl');
-  assert.equal(platform.detectLibc('linux', {}, muslReport, (p) => p.endsWith('ld-musl-x86_64.so.1')), 'glibc', 'arch mismatch → glibc (host arch dependent, only meaningful on x64)');
+  const muslLd = { x64: '/lib/ld-musl-x86_64.so.1', arm64: '/lib/ld-musl-aarch64.so.1' }[process.arch];
+  if (muslLd) {
+    assert.equal(platform.detectLibc('linux', {}, muslReport, (p) => p === muslLd), 'musl', 'ld-musl probe for the host arch → musl');
+  }
+  assert.equal(platform.detectLibc('linux', {}, muslReport, (p) => p === '/lib/ld-musl-sparc.so.1'), 'glibc', 'wrong arch → glibc');
   assert.equal(platform.detectLibc('linux', { GIT_DISCUSS_LIBC: 'musl' }, glibcReport), 'musl');
   assert.equal(platform.detectLibc('linux', { GIT_DISCUSS_LIBC: 'glibc' }, muslReport), 'glibc');
   assert.equal(platform.detectLibc('darwin', { GIT_DISCUSS_LIBC: 'musl' }), 'glibc', 'non-linux never musl');

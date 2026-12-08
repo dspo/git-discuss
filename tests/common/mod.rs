@@ -12,6 +12,16 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_git-discuss");
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// PATH with the directory of the binary under test in front, so `git discuss` resolves to it
+/// (on developer machines a globally installed git-discuss would otherwise be used instead).
+pub fn path_with_bin() -> std::ffi::OsString {
+    let bin_dir = Path::new(BIN).parent().unwrap().to_path_buf();
+    std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap()
+}
+
 pub struct TestRepo {
     /// Working tree of the main checkout.
     pub dir: PathBuf,
@@ -182,12 +192,7 @@ impl TestRepo {
         for (k, v) in self.env() {
             c.env(k, v);
         }
-        let bin_dir = Path::new(BIN).parent().unwrap().to_path_buf();
-        let path = std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        )))
-        .unwrap();
-        c.env("PATH", path);
+        c.env("PATH", path_with_bin());
         c.output().expect("spawn git discuss")
     }
 

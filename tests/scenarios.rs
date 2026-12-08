@@ -1796,12 +1796,14 @@ fn worktree_can_be_selected_with_c() {
     // `git -C <worktree> discuss …` from an unrelated cwd
     let elsewhere = base.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
+    let path = path_with_bin(); // `git -C … discuss` must find the binary under test
     let run_in = |cwd: &std::path::Path, program: &str, args: &[&str]| {
         let mut c = std::process::Command::new(program);
         c.args(args)
             .current_dir(cwd)
             .env("GIT_DISCUSS_LANG", "en")
-            .env("NO_COLOR", "1");
+            .env("NO_COLOR", "1")
+            .env("PATH", &path);
         c.output().unwrap()
     };
     let o = run_in(
