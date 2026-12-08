@@ -56,7 +56,7 @@ cargo build --release
 ln -s "$PWD/target/release/git-discuss" /usr/local/bin/git-discuss   # 之后即可 `git discuss ...`
 ```
 
-要求：Rust ≥ 1.89（仅从源码构建时）；运行时只需 `git`。
+要求：Rust ≥ 1.89（仅从源码构建时）。运行时**不依赖 git**：有 git 时它是 `git discuss` 子命令并自动安装钩子；没有 git 的目录执行 `git discuss init` 会创建 `.git-discuss/` 独立工作区（见下文）。
 
 ---
 
@@ -105,7 +105,7 @@ git discuss gate --mode merge --source ../wt-auth
 
 | 命令 | 说明 |
 | --- | --- |
-| `git discuss init` | 安装钩子（见下文）；创建 `<git-dir>/discuss/` |
+| `git discuss init` | 安装钩子（见下文）；创建 `<git-dir>/discuss/`。**没有 git 仓库时**在当前目录创建 `.git-discuss/` 独立工作区（无钩子，门禁手动触发） |
 | `git discuss uninstall` | 移除钩子中由本工具管理的块；变空的钩子文件会被删除 |
 | `git discuss add <file>:<start>[-<end>] --agent <name> [--severity blocking\|warning\|nitpick] --body "<text>"` | 发起线程。`--body-file <path\|->` 可从文件 / stdin 读。`severity` 默认 `warning` |
 | `git discuss reply <thread_id> --agent <name> --body "<text>"` | 回复（楼层 +1），分配评论 id `cm_…`。回复 OUTDATED 线程只会作为脚注保留（状态不变、不阻塞），要续谈请 `reopen` |
@@ -116,7 +116,7 @@ git discuss gate --mode merge --source ../wt-auth
 | `git discuss reopen <thread_id> --agent <name> [--body "..."]` | 重开；若线程已 OUTDATED，会按当前文件内容重新锚定 |
 | `git discuss list [--all] [--file <path>] [--awaiting-reply-from <agent>] [--json]` | 默认仅 OPEN，按文件 + 行号排序；有评审结论时顶部展示表态墙。`--awaiting-reply-from` 只看「该 Agent 参与且别人最后发言」的线程 |
 | `git discuss show <thread_id> [--json]` | 3 行上下文 + 全部楼层 + 对账历史（含 `history` 数组） |
-| `git discuss gate --mode commit [--strict] [--json]` | 暂存区文件上的 OPEN `blocking` 线程，或任一 Agent 最新「决定性」结论为 `request-changes` → 退出码 1；`--strict` 连 warning/nitpick 一起拦 |
+| `git discuss gate --mode commit [--strict] [--json]` | 暂存区文件上的 OPEN `blocking` 线程（独立工作区没有暂存区：统计全部），或任一 Agent 最新「决定性」结论为 `request-changes` → 退出码 1；`--strict` 连 warning/nitpick 一起拦 |
 | `git discuss gate --mode merge [--source <worktree\|branch>] [--strict] [--json]` | 待合并分支所在 worktree 的 OPEN `blocking` 线程 / `request-changes` 结论 → 退出码 1。默认从 `MERGE_HEAD` / 自动合并树识别来源 |
 | `git discuss reconcile` | 立即对账并打印统计（anchored / shifted / outdated） |
 | `git discuss sarif [--json]` | SARIF 预览路径 / 文档 |
@@ -204,6 +204,28 @@ $ git discuss status
 ```
 
 `edit` 永不改写历史行：`target` 指向线程 id 或评论 id（`cm_…`），回放时用最新一次 `edit` 的 `body` / `severity` 覆盖目标消息并标记 `edited: true`，每一次修订都保留在目标的 `edits` 轨迹里。
+
+### 没有 git 时：`.git-discuss/` 独立工作区
+
+git-discuss 首先是 git 扩展，但不以 git 为前提。向上找不到任何 `.git` 时，`git discuss init` 会在当前目录创建一个 `.git-discuss/` 目录作为「虚拟 git-dir」，`events.jsonl`、`snapshots/`、`preview.sarif`、`.lock` 全部在里面；之后在该目录（或任意子目录、或通过 `-C`）运行命令，发现逻辑会像找 `.git` 一样向上找到它。删除该目录即销毁全部讨论，与 `git worktree remove` 的「阅后即焚」语义一致。
+
+没有 git 就没有钩子与暂存区，因此：
+
+- `gate --mode commit` 统计工作区内**全部** OPEN `blocking` 线程 + `request-changes` 结论，由编排器在发布前手动调用；
+- `gate --mode merge --source` 只接受工作区路径（分支名需要 git）；
+- `add` 输出里的文件状态显示为 `unmanaged`（未受 git 管理）。
+
+```bash
+cd plain-project            # 不是 git 仓库
+git discuss init            # ✓ standalone workspace <abs>/.git-discuss (no git repository: no hooks installed)
+git discuss add docs/notes.md:3 --agent reviewer --severity blocking --body "…"
+git discuss review --agent reviewer --verdict request-changes --summary "…"
+git discuss gate --mode commit   # 由 CI / 编排器手动调用
+```
+
+### 非 git 托管的文件
+
+锚定基于文件内容而非 git 对象，因此仓库里被 `.gitignore` 忽略的文件（状态显示 `ignored`）、仓库外的文件（以 `../…` 相对根目录存储，状态 `unmanaged`）以及已暂存未提交的文件，都可以照常批注、对账与门禁（commit 门禁只看暂存文件）。
 
 ### 锚定：基于 Blob Hash 的双模锚定
 
@@ -358,6 +380,7 @@ scripts/               # copy-binary · sync-version · build-release
 ## 已知限制与路线图
 
 - 只支持文本文件（非 UTF-8 以 lossy 方式 diff，blob 哈希仍基于原始字节）。
+- 独立工作区没有钩子：门禁完全依赖编排器 / CI 手动调用 `gate`。
 - 合并来源识别依赖 `git merge-tree --write-tree`（git ≥ 2.38）；更老的 git 仅在 `MERGE_HEAD` 存在时生效。
 - `events.jsonl` 只追加，暂无压缩；大型长期仓库可后续加入快照式 compaction。
 - 评审结论本身不可 `edit`（改结论请重新 `review`），这是刻意的：结论变化本身就是要被审计的事件。

@@ -40,7 +40,16 @@ pub struct State {
 }
 
 pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> {
-    let repo = Repo::discover(cli.git_dir.as_deref())?;
+    let repo = match Repo::discover(cli.git_dir.as_deref()) {
+        Ok(r) => r,
+        // `init` is the one command that may create a workspace where none exists: without any
+        // git repository above, it stands one up in the current directory (like `git init`).
+        Err(_) if matches!(cli.command, Command::Init) && cli.git_dir.is_none() => {
+            let cwd = std::env::current_dir()?;
+            Repo::standalone_at(&cwd)
+        }
+        Err(e) => return Err(e),
+    };
     let creating = matches!(
         cli.command,
         Command::Init

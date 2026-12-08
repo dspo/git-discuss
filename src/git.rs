@@ -2,6 +2,13 @@
 //! looking for `.git`) so that read-only commands never spawn `git` and stay in
 //! the low-millisecond range; `git` is only spawned for operations that need the
 //! index / config / worktree list.
+//!
+//! git-discuss is a git extension first, but it also works where git is absent:
+//! without any `.git` above the current directory it looks for a **standalone
+//! workspace** — a `.git-discuss/` directory created by `git discuss init` — and
+//! uses it as a virtual git dir. Everything (events, snapshots, SARIF) lives
+//! inside that one directory, so deleting it disposes of the discussions, exactly
+//! like `git worktree remove` does for a linked worktree.
 
 use std::env;
 use std::fs;
@@ -10,14 +17,44 @@ use std::process::Command;
 
 use crate::error::{Error, Result};
 
+/// Name of the standalone workspace directory used when git is absent.
+pub const STANDALONE_DIR: &str = ".git-discuss";
+
 #[derive(Debug, Clone)]
 pub struct Repo {
-    /// `git rev-parse --git-dir` — `.git` for the main worktree, `.git/worktrees/<name>` for linked ones.
+    /// `git rev-parse --git-dir` — `.git` for the main worktree, `.git/worktrees/<name>` for linked ones,
+    /// or `<root>/.git-discuss` for a standalone workspace.
     pub git_dir: PathBuf,
-    /// `git rev-parse --git-common-dir` — the directory holding objects, refs and hooks.
+    /// `git rev-parse --git-common-dir` — the directory holding objects, refs and hooks
+    /// (same as `git_dir` when standalone).
     pub common_dir: PathBuf,
     /// Top of the working tree, if any (None for bare repositories).
     pub work_tree: Option<PathBuf>,
+    /// True when no git repository is involved (`.git-discuss` workspace only).
+    pub standalone: bool,
+}
+
+impl Repo {
+    /// A standalone workspace rooted at `dir` (created on demand by `git discuss init` when no
+    /// git repository is found).
+    pub fn standalone_at(dir: &Path) -> Repo {
+        let git_dir = dir.join(STANDALONE_DIR);
+        Repo {
+            git_dir: git_dir.clone(),
+            common_dir: git_dir,
+            work_tree: Some(dir.to_path_buf()),
+            standalone: true,
+        }
+    }
+
+    /// Where discussions live: `<git-dir>/discuss/` inside git, the workspace dir itself when standalone.
+    pub fn discuss_dir(&self) -> PathBuf {
+        if self.standalone {
+            self.git_dir.clone()
+        } else {
+            self.git_dir.join(crate::store::DIR_NAME)
+        }
+    }
 }
 
 impl Repo {
@@ -30,10 +67,18 @@ impl Repo {
     /// Discover the repository containing `start` (a directory inside a worktree).
     pub fn discover_from(start: &Path, override_git_dir: Option<&Path>) -> Result<Repo> {
         let env_git_dir = env::var_os("GIT_DIR").map(PathBuf::from);
-        let (git_dir, walked_root) = match override_git_dir.or(env_git_dir.as_deref()) {
-            Some(g) => (normalize_abs(start, g), None),
+        let (git_dir, walked_root, standalone) = match override_git_dir.or(env_git_dir.as_deref()) {
+            Some(g) => (normalize_abs(start, g), None, false),
             None => walk(start)?,
         };
+        if standalone {
+            return Ok(Repo {
+                git_dir: git_dir.clone(),
+                common_dir: git_dir,
+                work_tree: walked_root,
+                standalone: true,
+            });
+        }
         if !git_dir.join("HEAD").exists() {
             return Err(Error::new(format!(
                 "not a git repository: {} is not a git directory",
@@ -58,6 +103,7 @@ impl Repo {
             git_dir,
             common_dir,
             work_tree,
+            standalone: false,
         })
     }
 
@@ -67,7 +113,9 @@ impl Repo {
         })
     }
 
-    /// Convert a user-supplied path into a repo-root-relative POSIX path (the form stored in events).
+    /// Convert a user-supplied path into a root-relative POSIX path (the form stored in events).
+    /// Files outside the work tree are allowed too (anchoring is content-based); they are stored
+    /// as `../…` so they stay addressable from the root.
     pub fn rel_path(&self, path: &Path) -> Result<String> {
         let abs = if path.is_absolute() {
             normalize(path)
@@ -78,19 +126,15 @@ impl Repo {
         let stripped = match abs.strip_prefix(&root) {
             Ok(r) => r.to_path_buf(),
             Err(_) => {
-                // Symlinked roots (e.g. /var -> /private/var on macOS): retry with canonical forms.
-                let a = fs::canonicalize(&abs)
-                    .map_err(|e| Error::new(format!("{}: {e}", abs.display())))?;
-                let r = fs::canonicalize(&root)?;
-                a.strip_prefix(&r)
-                    .map_err(|_| {
-                        Error::new(format!(
-                            "{} is outside the work tree {}",
-                            abs.display(),
-                            r.display()
-                        ))
-                    })?
-                    .to_path_buf()
+                // Symlinked roots (e.g. /var -> /private/var on macOS): retry with canonical forms,
+                // otherwise keep the file addressable as `../…` (it lies outside the work tree).
+                match (fs::canonicalize(&abs), fs::canonicalize(&root)) {
+                    (Ok(a), Ok(r)) => match a.strip_prefix(&r) {
+                        Ok(rel) => rel.to_path_buf(),
+                        Err(_) => relative_to(&r, &a),
+                    },
+                    _ => relative_to(&root, &abs),
+                }
             }
         };
         if stripped.as_os_str().is_empty() {
@@ -113,11 +157,11 @@ impl Repo {
     }
 }
 
-fn walk(start: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+fn walk(start: &Path) -> Result<(PathBuf, Option<PathBuf>, bool)> {
     for dir in start.ancestors() {
         let dot = dir.join(".git");
         if dot.is_dir() {
-            return Ok((dot, Some(dir.to_path_buf())));
+            return Ok((dot, Some(dir.to_path_buf()), false));
         }
         if dot.is_file() {
             if let Ok(s) = fs::read_to_string(&dot) {
@@ -125,14 +169,40 @@ fn walk(start: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
                     return Ok((
                         normalize_abs(dir, Path::new(rest.trim())),
                         Some(dir.to_path_buf()),
+                        false,
                     ));
                 }
             }
         }
     }
+    // No git anywhere above: a standalone workspace created by `git discuss init`.
+    for dir in start.ancestors() {
+        let ws = dir.join(STANDALONE_DIR);
+        if ws.is_dir() {
+            return Ok((ws, Some(dir.to_path_buf()), true));
+        }
+    }
     Err(Error::new(
-        "not a git repository (or any parent directory): .git",
+        "not a git repository (or any parent directory): .git — and no .git-discuss workspace found; run `git discuss init` here to create one without git",
     ))
+}
+
+/// Lexical `abs` relative to `root` even when it lies outside (`../../x`).
+fn relative_to(root: &Path, abs: &Path) -> PathBuf {
+    let r: Vec<_> = root.components().collect();
+    let a: Vec<_> = abs.components().collect();
+    let mut i = 0;
+    while i < r.len() && i < a.len() && r[i] == a[i] {
+        i += 1;
+    }
+    let mut out = PathBuf::new();
+    for _ in i..r.len() {
+        out.push("..");
+    }
+    for c in &a[i..] {
+        out.push(c.as_os_str());
+    }
+    out
 }
 
 /// Lexically normalize a path (resolve `.` and `..` without touching the filesystem).
@@ -291,10 +361,12 @@ fn resolve_ref(repo: &Repo, r: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Coarse status of a file for the `add` output: `untracked` / `staged` / `modified` / `clean` / `ignored`.
+/// Coarse status of a file for the `add` output: `untracked` / `staged` / `modified` / `clean` / `ignored`,
+/// or `unmanaged` when git cannot tell (no repository, or the file lies outside of it).
 pub fn file_status(root: &Path, rel: &str) -> &'static str {
-    let Some(out) = git_opt(root, &["status", "--porcelain", "--", rel]) else {
-        return "unknown";
+    // `--ignored` is what makes git report `!!` entries for ignored files at all.
+    let Some(out) = git_opt(root, &["status", "--porcelain", "--ignored", "--", rel]) else {
+        return "unmanaged";
     };
     let line = out.lines().next().unwrap_or("");
     let b = line.as_bytes();
@@ -340,6 +412,22 @@ pub fn git_dir_file(repo: &Repo, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_paths_escape_the_root() {
+        assert_eq!(
+            relative_to(Path::new("/a/b"), Path::new("/a/x.rs")),
+            PathBuf::from("../x.rs")
+        );
+        assert_eq!(
+            relative_to(Path::new("/a/b"), Path::new("/a/b/c.rs")),
+            PathBuf::from("c.rs")
+        );
+        assert_eq!(
+            relative_to(Path::new("/a/b"), Path::new("/q")),
+            PathBuf::from("../../q")
+        );
+    }
 
     #[test]
     fn normalize_collapses_dots() {

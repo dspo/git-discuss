@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::path::{Path, PathBuf};
+
 use common::*;
 use serde_json::Value;
 
@@ -1876,4 +1878,327 @@ fn worktree_can_be_selected_with_c() {
     );
     assert_eq!(o.status.code(), Some(2));
     assert!(stderr(&o).contains("-C"), "{}", stderr(&o));
+}
+
+// ───────────────────────────── no git: standalone workspace & unmanaged files ─────────────────────────────
+
+/// A bare directory (no git at all) from which git-discuss is driven by hand.
+struct PlainDir {
+    dir: PathBuf,
+}
+
+impl PlainDir {
+    fn new(name: &str) -> PlainDir {
+        let base = std::env::temp_dir().join(format!(
+            "git-discuss-plain-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = base.join("notes-project");
+        std::fs::create_dir_all(&dir).unwrap();
+        PlainDir { dir }
+    }
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+    fn run_in(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
+        let mut c = std::process::Command::new(BIN);
+        c.args(args)
+            .current_dir(cwd)
+            .env("GIT_DISCUSS_LANG", "en")
+            .env("NO_COLOR", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        c.output().unwrap()
+    }
+    fn gd(&self, args: &[&str]) -> std::process::Output {
+        self.run_in(&self.dir, args)
+    }
+    fn gd_ok(&self, args: &[&str]) -> String {
+        let o = self.gd(args);
+        assert!(
+            o.status.success(),
+            "git-discuss {} failed: {}",
+            args.join(" "),
+            stderr(&o)
+        );
+        stdout(&o)
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("--json");
+        parse_json(&self.gd(&full))
+    }
+    fn json_any(&self, args: &[&str]) -> Value {
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("--json");
+        parse_json(&self.gd(&full))
+    }
+    fn workspace(&self) -> PathBuf {
+        self.dir.join(".git-discuss")
+    }
+}
+
+impl Drop for PlainDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.dir.parent().unwrap());
+    }
+}
+
+#[test]
+fn standalone_workspace_works_without_git() {
+    let plain = PlainDir::new("standalone");
+    let notes = "meeting notes\n- item a\n- item b\n";
+    plain.write("docs/notes.md", notes);
+
+    // Without git and without `init` there is nowhere to persist: a clear hint, nothing created.
+    let o = plain.gd(&["list"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = stderr(&o);
+    assert!(
+        err.contains("no .git-discuss workspace") && err.contains("git discuss init"),
+        "{err}"
+    );
+    assert!(!plain.workspace().exists());
+
+    // `init` creates the standalone workspace; no git, no hooks, no stray files.
+    let out = plain.gd_ok(&["init"]);
+    assert!(
+        out.contains("standalone workspace") && out.contains("no hooks installed"),
+        "{out}"
+    );
+    assert!(plain.workspace().join("snapshots").is_dir());
+    assert!(!plain.dir.join(".git").exists());
+    let v = plain.json(&["init"]);
+    assert_eq!(v["standalone"], true);
+    assert!(v["hooks"].is_null());
+    assert_eq!(plain.gd(&["uninstall"]).status.code(), Some(2));
+
+    // Threads, replies, edits and verdicts all work the same.
+    let id = id_of(&plain.gd_ok(&[
+        "add",
+        "docs/notes.md:2",
+        "--agent",
+        "reviewer",
+        "--severity",
+        "blocking",
+        "--body",
+        "item a is wrong",
+    ]));
+    assert!(plain
+        .gd_ok(&[
+            "add",
+            "docs/notes.md:3",
+            "--agent",
+            "reviewer",
+            "--body",
+            "expand b"
+        ])
+        .contains("(unmanaged)"));
+    plain.gd_ok(&["reply", &id, "--agent", "author", "--body", "fixed below"]);
+    plain.gd_ok(&[
+        "edit",
+        &id,
+        "--agent",
+        "reviewer",
+        "--severity",
+        "warning",
+        "--body",
+        "item a: typo",
+    ]);
+    plain.gd_ok(&[
+        "review",
+        "--agent",
+        "reviewer",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "needs a decision",
+    ]);
+
+    let st = plain.json(&["status"]);
+    assert_eq!(st["worktree"], "notes-project");
+    assert_eq!(st["gate"]["ok"], false);
+    assert_eq!(st["gate"]["blocking_reviews"][0]["agent"], "reviewer");
+
+    // No index in a standalone workspace: the commit gate counts every open blocking thread,
+    // plus request-changes verdicts, and is meant to be run by hand.
+    plain.gd_ok(&[
+        "add",
+        "docs/notes.md:1",
+        "--agent",
+        "auditor",
+        "--severity",
+        "blocking",
+        "--body",
+        "title",
+    ]);
+    let o = plain.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stdout(&o).contains("in this workspace"), "{}", stdout(&o));
+    let v = plain.json_any(&["gate", "--mode", "commit"]);
+    assert_eq!(v["blocking"].as_array().unwrap().len(), 1);
+    assert_eq!(v["blocking_reviews"].as_array().unwrap().len(), 1);
+    let title_thread = {
+        let all = plain.json(&["list", "--all"]);
+        all["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["author"] == "auditor")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    plain.gd_ok(&[
+        "close",
+        &title_thread,
+        "--agent",
+        "auditor",
+        "--resolution",
+        "resolved",
+    ]);
+    let o = plain.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "request-changes still blocks: {}",
+        stdout(&o)
+    );
+    plain.gd_ok(&[
+        "review",
+        "--agent",
+        "reviewer",
+        "--verdict",
+        "approve",
+        "--summary",
+        "ok",
+    ]);
+    let o = plain.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("no blocking threads in this workspace"),
+        "{}",
+        stdout(&o)
+    );
+
+    // Anchoring is content-based, so line drift reconciles without git too.
+    plain.write("docs/notes.md", &format!("# heading\n\n{notes}"));
+    let v = plain.json(&["list"]);
+    let a = v["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["author"] == "reviewer" && t["body"] == "expand b")
+        .unwrap();
+    assert_eq!(a["location"], "docs/notes.md:5");
+    assert_eq!(a["status"], "OPEN");
+
+    // Discovery walks up from subdirectories and `-C` works from unrelated places.
+    let sub = plain.dir.join("docs");
+    let o = plain.run_in(&sub, &["list", "--json"]);
+    assert_eq!(parse_json(&o)["worktree"], "notes-project");
+    let elsewhere = plain.dir.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let o = plain.run_in(&elsewhere, &["list"]);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "sibling directory without a workspace is rejected"
+    );
+    let o = plain.run_in(
+        &elsewhere,
+        &["-C", plain.dir.to_str().unwrap(), "list", "--json"],
+    );
+    assert_eq!(parse_json(&o)["total"], 2);
+
+    // Cross-workspace merge gate by path (branch names need git).
+    let other = PlainDir::new("standalone-other");
+    other.write("readme.md", "x\n");
+    other.gd_ok(&["init"]);
+    let o = plain.run_in(
+        &plain.dir,
+        &[
+            "-C",
+            plain.dir.to_str().unwrap(),
+            "gate",
+            "--mode",
+            "merge",
+            "--source",
+            other.dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert_eq!(
+        plain
+            .gd(&["gate", "--mode", "merge", "--source", "main"])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // Everything lived in `.git-discuss/`: removing it disposes of every trace.
+    assert_eq!(
+        std::fs::read_dir(&plain.dir).unwrap().count(),
+        2,
+        "only docs/ and .git-discuss/ exist"
+    );
+    std::fs::remove_dir_all(plain.workspace()).unwrap();
+    assert_eq!(plain.gd(&["list"]).status.code(), Some(2));
+}
+
+#[test]
+fn ignored_and_outside_files_inside_a_git_repo() {
+    let repo = TestRepo::new("unmanaged");
+    repo.gd_ok(&["init"]);
+    repo.write(".gitignore", "secret.env\n");
+    repo.write("secret.env", "TOKEN=abc\n");
+    repo.git_ok(&["add", ".gitignore"]);
+    repo.git_ok(&["commit", "-q", "-m", "gitignore"]);
+    // a file git refuses to track is still discussable
+    let out = repo.gd_ok(&[
+        "add",
+        "secret.env:1",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "token in repo",
+    ]);
+    assert!(out.contains("(ignored)"), "{out}");
+    // a file outside the work tree is stored relative to the root and stays reconcilable
+    let outside = repo.dir.parent().unwrap().join("outside.txt");
+    std::fs::write(&outside, "hello\nworld\n").unwrap();
+    let out = repo.gd_ok(&[
+        "add",
+        "../outside.txt:2",
+        "--agent",
+        "reviewer",
+        "--body",
+        "typo",
+    ]);
+    assert!(out.contains("on ../outside.txt:2 (unmanaged)"), "{out}");
+    let v = repo.json(&["list", "--file", "../outside.txt"]);
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["threads"][0]["file"], "../outside.txt");
+    std::fs::write(&outside, "hello\nWorld\n").unwrap();
+    assert_eq!(
+        repo.json(&["list", "--all"])["threads"][0]["status"],
+        "OUTDATED"
+    );
+    // the commit gate only looks at staged files, so neither of these blocks anything
+    repo.git_ok(&["add", "secret.env", "-f"]);
+    let o = repo.gd(&["gate", "--mode", "commit"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "secret.env is staged and blocking"
+    );
 }

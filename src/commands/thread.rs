@@ -88,7 +88,11 @@ pub fn add(ctx: &Ctx, target: &str, agent: &str, severity: Severity, body: &str)
         println!("{}", serde_json::to_string_pretty(&t.to_json())?);
         return Ok(0);
     }
-    let file_state = git::file_status(&root, &rel);
+    let file_state = if ctx.repo.standalone {
+        "unmanaged"
+    } else {
+        git::file_status(&root, &rel)
+    };
     println!(
         "{}",
         ctx.lang.t(
@@ -116,6 +120,7 @@ fn file_state_zh(s: &str) -> &'static str {
         "modified" => "有未暂存修改",
         "clean" => "已提交",
         "ignored" => "被忽略",
+        "unmanaged" => "未受 git 管理",
         _ => "未知状态",
     }
 }

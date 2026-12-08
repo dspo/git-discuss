@@ -9,6 +9,43 @@ use crate::git;
 use crate::hooks;
 
 pub fn run(ctx: &Ctx) -> Result<i32> {
+    // Without git there are no hooks to install: the workspace is just the `.git-discuss/` directory,
+    // and the gate is driven by hand (`git discuss gate --mode commit`).
+    if ctx.repo.standalone {
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "standalone": true,
+                    "hooks": serde_json::Value::Null,
+                    "store": ctx.store.dir,
+                    "workspace": ctx.repo.work_tree,
+                }))?
+            );
+            return Ok(0);
+        }
+        println!(
+            "{}",
+            ctx.lang.t(
+                &format!(
+                    "✓ standalone workspace {} (no git repository: no hooks installed)",
+                    ctx.store.dir.display()
+                ),
+                &format!(
+                    "✓ 独立工作区 {}（非 git 仓库：不安装钩子）",
+                    ctx.store.dir.display()
+                ),
+            )
+        );
+        println!(
+            "{}",
+            ctx.lang.t(
+                "ℹ run `git discuss gate --mode commit` by hand before shipping; run `git discuss init` inside a git repository to get commit / merge hooks.",
+                "ℹ 发布前请手动执行 `git discuss gate --mode commit`；在 git 仓库里执行 `git discuss init` 可获得 commit / merge 钩子。",
+            )
+        );
+        return Ok(0);
+    }
     let hooks_dir = git::hooks_dir(&ctx.repo)?;
     let bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("git-discuss"));
     let report = hooks::install(&hooks_dir, &bin)?;
@@ -16,6 +53,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "standalone": false,
                 "hooks_dir": hooks_dir,
                 "hooks": hooks::HOOK_NAMES,
                 "created": report.created,
@@ -74,6 +112,11 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
 }
 
 pub fn uninstall(ctx: &Ctx) -> Result<i32> {
+    if ctx.repo.standalone {
+        return Err(crate::error::Error::new(
+            "standalone workspace: there are no git hooks to remove",
+        ));
+    }
     let hooks_dir = git::hooks_dir(&ctx.repo)?;
     let report = hooks::uninstall(&hooks_dir)?;
     if ctx.json {

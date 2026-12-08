@@ -26,7 +26,7 @@ pub struct Store {
 impl Store {
     /// Open the store of `repo`. With `create` the directories are made and the lock is always taken.
     pub fn open(repo: &Repo, create: bool) -> Result<Store> {
-        let dir = repo.git_dir.join(DIR_NAME);
+        let dir = repo.discuss_dir();
         if create {
             fs::create_dir_all(dir.join(SNAPSHOTS_DIR))?;
         }
@@ -192,6 +192,7 @@ mod tests {
             git_dir: tmp.clone(),
             common_dir: tmp.clone(),
             work_tree: None,
+            standalone: false,
         };
         let s = Store::open(&repo, false).unwrap();
         assert!(!s.exists());

@@ -47,30 +47,44 @@ pub fn run(ctx: &Ctx, mode: Mode, source: Option<&str>, strict: bool, quiet: boo
 
 fn commit_gate(ctx: &Ctx, strict: bool, quiet: bool) -> Result<i32> {
     let state = load_state(&ctx.repo, &ctx.store)?;
-    let root = ctx.repo.work_tree()?.to_path_buf();
-    let staged = git::staged_files(&root)?;
+    // Inside git the gate looks at staged files; a standalone workspace has no index,
+    // so every open blocking thread counts.
+    let staged = if ctx.repo.standalone {
+        None
+    } else {
+        Some(git::staged_files(ctx.repo.work_tree()?)?)
+    };
+    let scope = if ctx.repo.standalone {
+        ctx.lang.t("in this workspace", "本工作区内").to_string()
+    } else {
+        ctx.lang.t("on staged files", "暂存文件上").to_string()
+    };
     let blocked = Blocked {
-        threads: gating_threads(&state.threads, Some(&staged), strict),
+        threads: gating_threads(&state.threads, staged.as_deref(), strict),
         reviews: gating_reviews(&state.threads),
     };
+    let scope_for_msg = scope.clone();
     let code = report(
         ctx,
         "commit",
         quiet,
         &blocked,
         None,
-        |n_threads, n_reviews| commit_blocked_msg(ctx, n_threads, n_reviews, "on staged files"),
+        |n_threads, n_reviews| commit_blocked_msg(ctx, n_threads, n_reviews, &scope_for_msg),
         || {
             ctx.lang
                 .t(
-                    "Commit gate passed: no blocking threads on staged files.",
-                    "Commit 门禁通过：暂存文件上没有未解决的 blocking 批注。",
+                    &format!("Commit gate passed: no blocking threads {scope}."),
+                    &format!("Commit 门禁通过：{scope}没有未解决的 blocking 批注。"),
                 )
                 .to_string()
         },
     )?;
     if code != 0 {
         return Ok(code);
+    }
+    if ctx.repo.standalone {
+        return Ok(0);
     }
     // `git commit` that concludes a conflicted merge also honours the merge gate.
     if git::git_dir_file(&ctx.repo, "MERGE_HEAD").is_some() {
@@ -282,6 +296,11 @@ fn resolve_source(ctx: &Ctx, source: &str) -> Result<MergeSource> {
             detected_via: "--source",
         });
     }
+    if ctx.repo.standalone {
+        return Err(Error::new(
+            "standalone workspace: `--source` must be a workspace path (branch names need git)",
+        ));
+    }
     let root = ctx.repo.work_tree()?.to_path_buf();
     let wts = git::worktrees(&root)?;
     let want = if source.starts_with("refs/") {
@@ -311,6 +330,10 @@ fn resolve_source(ctx: &Ctx, source: &str) -> Result<MergeSource> {
 ///    auto-merged tree (`AUTO_MERGE`, falling back to the index's tree). `GIT_REFLOG_ACTION`
 ///    (`merge <name>`) is tried first to spare the other candidates.
 pub fn detect_source(ctx: &Ctx) -> Result<Option<MergeSource>> {
+    if ctx.repo.standalone {
+        // No git, no merge: the only cross-workspace check is `--source <path>` by hand.
+        return Ok(None);
+    }
     let root = ctx.repo.work_tree()?.to_path_buf();
     let wts = git::worktrees(&root)?;
     let finish = |w: Worktree, via: &'static str| MergeSource {
