@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use crate::cli::Mode;
-use crate::commands::{gating_reviews, gating_threads, load_state, print_card, Ctx};
+use crate::commands::{gating_reviews, gating_threads, load_state, print_card, read_code, Ctx};
 use crate::error::{Error, Result};
 use crate::git::{self, Worktree};
 use crate::model::{Review, Thread};
@@ -200,6 +200,30 @@ fn report(
     if ctx.json {
         print_json(mode, blocked, source)?;
         return Ok(if blocked.is_empty() { 0 } else { 1 });
+    }
+    if ctx.markdown {
+        let scope = match mode {
+            "commit" => "Commit",
+            _ => "Merge",
+        };
+        let mut out = crate::markdown::gate_md(scope, &blocked.threads, &blocked.reviews);
+        if let Some(s) = source {
+            out.push_str(&format!(
+                "Merge source: worktree `{}` (branch {}), detected via {}.\n\n",
+                s.worktree.path.display(),
+                s.branch,
+                s.detected_via
+            ));
+        }
+        for t in &blocked.threads {
+            out.push_str(&crate::markdown::thread_md(
+                t,
+                read_code(&ctx.repo, t).as_deref(),
+                0,
+            ));
+        }
+        print!("{out}");
+        return Ok(1);
     }
     if blocked.is_empty() {
         if !quiet {

@@ -70,6 +70,13 @@ pub fn run(
         println!("{}", serde_json::to_string_pretty(&t.to_json())?);
         return Ok(0);
     }
+    if ctx.markdown {
+        print!(
+            "{}",
+            crate::markdown::thread_md(t, crate::commands::read_code(&ctx.repo, t).as_deref(), 0)
+        );
+        return Ok(0);
+    }
     let mut changes: Vec<String> = Vec::new();
     if body.is_some() && before_body != body.clone().unwrap_or_default() {
         changes.push("body".to_string());

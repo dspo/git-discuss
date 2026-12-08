@@ -41,6 +41,30 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         );
         return Ok(0);
     }
+    if ctx.markdown {
+        let mut out = crate::markdown::reviews_table(&name, &standing);
+        out.push_str(&crate::markdown::gate_md(
+            "Commit",
+            &blocking_threads,
+            &blocking_reviews,
+        ));
+        out.push_str(&format!("## Inline Threads ({} open)\n\n", open.len()));
+        if open.is_empty() {
+            out.push_str("_No open inline threads._\n");
+        } else {
+            out.push_str(&crate::markdown::thread_index(&open));
+            out.push('\n');
+            for t in &open {
+                out.push_str(&crate::markdown::thread_md(
+                    t,
+                    read_code(&ctx.repo, t).as_deref(),
+                    0,
+                ));
+            }
+        }
+        print!("{out}");
+        return Ok(0);
+    }
 
     print!(
         "{}",

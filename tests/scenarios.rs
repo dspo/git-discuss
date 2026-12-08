@@ -2426,3 +2426,184 @@ fn show_review_by_id_including_superseded_ones() {
     assert!(v["superseded_by"].is_null());
     assert_eq!(repo.gd(&["show", "rv_NOPE"]).status.code(), Some(2));
 }
+
+// ───────────────────────────── --markdown: agent-first output ─────────────────────────────
+
+#[test]
+fn markdown_output_for_agents() {
+    let repo = TestRepo::new("markdown");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    repo.git_ok(&["add", "src/pay.rs"]);
+
+    // add --markdown prints the created thread in markdown
+    let md = repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "硬编码密钥",
+        "--markdown",
+    ]);
+    assert!(
+        md.contains("### th_") && md.contains("· src/pay.rs:4 · OPEN · blocking"),
+        "{md}"
+    );
+    assert!(md.contains("- author: **security**"), "{md}");
+    assert!(
+        md.contains("```\n    4 >     let key = \"sk_test_mock_key_for_local_ut\";\n```"),
+        "{md}"
+    );
+    assert!(md.contains("> **🤖 security** · "), "{md}");
+    let id = {
+        let v = repo.json(&["list"]);
+        v["threads"][0]["id"].as_str().unwrap().to_string()
+    };
+
+    // reply --markdown nests floors and exposes the comment id for `edit cm_…`
+    let md = repo.gd_ok(&[
+        "reply",
+        &id,
+        "--agent",
+        "coder",
+        "--body",
+        "这是单元测试专用 mock key",
+        "--markdown",
+    ]);
+    assert!(md.contains("> > **🤖 coder** (`cm_"), "{md}");
+    let cm = repo.json(&["show", &id])["replies"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let md = repo.gd_ok(&[
+        "edit",
+        &cm,
+        "--agent",
+        "coder",
+        "--body",
+        "补充说明",
+        "--markdown",
+    ]);
+    assert!(
+        md.contains("> > **🤖 coder** (`cm_") && md.contains("_(edited)_"),
+        "{md}"
+    );
+
+    // review --markdown
+    let md = repo.gd_ok(&[
+        "review",
+        "--agent",
+        "security",
+        "--verdict",
+        "request-changes",
+        "--summary",
+        "第一轮\n\n请修复",
+        "--markdown",
+    ]);
+    assert!(
+        md.starts_with("## Review rv_") && md.contains("— REQUEST_CHANGES"),
+        "{md}"
+    );
+    assert!(
+        md.contains("- status: **current**") && md.contains("### Summary\n\n第一轮\n\n请修复"),
+        "{md}"
+    );
+    assert!(
+        md.contains("| Thread | Location | Severity | Status | Author |")
+            && md.contains(&format!(
+                "| `{id}` | src/pay.rs:4 | blocking | OPEN | security |"
+            )),
+        "{md}"
+    );
+    assert!(
+        md.contains("**Gate still blocked** by request-changes from: security."),
+        "{md}"
+    );
+
+    // status --markdown: table, gate, threads
+    let md = repo.gd_ok(&["status", "--markdown"]);
+    assert!(
+        md.contains("## Review Summary — Worktree: main")
+            && md.contains("| Agent | Verdict | Review | Updated | Threads | Summary |"),
+        "{md}"
+    );
+    assert!(md.contains("| security | REQUEST_CHANGES | `rv_"), "{md}");
+    assert!(
+        md.contains("## Commit gate: BLOCKED")
+            && md.contains("Blocking threads (1):")
+            && md.contains("Reviewers still requesting changes (1):"),
+        "{md}"
+    );
+    assert!(
+        md.contains("How to unblock:")
+            && md.contains(&format!("`git discuss close {id} --agent <name>")),
+        "{md}"
+    );
+    assert!(
+        md.contains("## Inline Threads (1 open)")
+            && md.contains(&format!(
+                "- `{id}` · src/pay.rs:4 · OPEN · blocking · by security · 1 floor(s)"
+            )),
+        "{md}"
+    );
+
+    // gate --markdown keeps exit code 1 and explains the block
+    let o = repo.gd(&["gate", "--mode", "commit", "--markdown"]);
+    assert_eq!(o.status.code(), Some(1));
+    let md = stdout(&o);
+    assert!(
+        md.contains("## Commit gate: BLOCKED")
+            && md.contains(&format!("- `{id}` · src/pay.rs:4 · blocking · security")),
+        "{md}"
+    );
+
+    // list --markdown: table + sections; --json is rejected alongside
+    let md = repo.gd_ok(&["list", "--markdown"]);
+    assert!(
+        md.contains("## Inline Threads (1 open, 1 total)") && md.contains("### th_"),
+        "{md}"
+    );
+    assert_eq!(
+        repo.gd(&["list", "--markdown", "--json"]).status.code(),
+        Some(2)
+    );
+
+    // show --markdown: code context, edits, anchor history, reviews
+    repo.write("src/pay.rs", &format!("# header\n{}", PAY_RS));
+    let md = repo.gd_ok(&["show", &id, "--markdown"]);
+    assert!(
+        md.contains("### Edits") && md.contains(&format!("- `{cm}` · ")),
+        "{md}"
+    );
+    assert!(
+        md.contains("### Anchor history") && md.contains("shifted "),
+        "{md}"
+    );
+    assert!(
+        md.contains("    2   use std::env;")
+            && md.contains("    5 >     let key = \"sk_test_mock_key_for_local_ut\";"),
+        "{md}"
+    );
+    let rv = repo.json(&["status"])["reviews"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let md = repo.gd_ok(&["show", &rv, "--markdown"]);
+    assert!(
+        md.contains(&format!("## Review {rv} — REQUEST_CHANGES")) && md.contains("- threads: 1"),
+        "{md}"
+    );
+    // no reviews yet → explicit placeholder
+    let plain = PlainDir::new("markdown-plain");
+    plain.write("a.md", "x\n");
+    plain.gd_ok(&["init"]);
+    assert!(plain
+        .gd_ok(&["status", "--markdown"])
+        .contains("_No reviews yet._"));
+    assert!(plain
+        .gd_ok(&["status", "--markdown"])
+        .contains("## Commit gate: PASS"));
+}

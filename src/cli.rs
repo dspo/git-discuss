@@ -21,6 +21,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Render output as GitHub-flavoured Markdown for LLM agents (stable English labels; excludes --json)
+    #[arg(long, global = true, conflicts_with = "json")]
+    pub markdown: bool,
+
     /// Disable ANSI colors
     #[arg(long, global = true)]
     pub no_color: bool,

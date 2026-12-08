@@ -17,6 +17,7 @@ mod git;
 mod hooks;
 mod id;
 mod lang;
+mod markdown;
 mod model;
 mod reconcile;
 mod render;
@@ -41,6 +42,7 @@ fn main() {
     let lang = lang::Lang::detect();
     let color = !cli.no_color
         && !cli.json
+        && !cli.markdown
         && std::env::var_os("NO_COLOR").is_none()
         && std::io::stdout().is_terminal();
     let code = match commands::dispatch(&cli, &lang, color) {

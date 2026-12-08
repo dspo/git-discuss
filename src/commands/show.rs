@@ -26,6 +26,34 @@ pub fn run(ctx: &Ctx, id: &str) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
     }
+    if ctx.markdown {
+        let mut out = crate::markdown::thread_md(t, read_code(&ctx.repo, t).as_deref(), 3);
+        if !t.edits.is_empty() || t.replies.iter().any(|p| !p.edits.is_empty()) {
+            out.push_str("### Edits\n\n");
+            for e in &t.edits {
+                out.push_str(&format!("- `{}` · {} · {}\n", t.id, e.ts, describe_edit(e)));
+            }
+            for p in &t.replies {
+                for e in &p.edits {
+                    out.push_str(&format!(
+                        "- `{}` · {} · {}\n",
+                        p.id.clone().unwrap_or_default(),
+                        e.ts,
+                        describe_edit(e)
+                    ));
+                }
+            }
+            out.push('\n');
+        }
+        if !t.history.is_empty() {
+            out.push_str("### Anchor history\n\n");
+            for h in &t.history {
+                out.push_str(&format!("- {} · {}\n", h.ts, describe_history(h)));
+            }
+        }
+        print!("{out}");
+        return Ok(0);
+    }
     let r = Renderer::new(ctx.color);
     print!("{}", r.card(t, read_code(&ctx.repo, t).as_deref(), 3, true));
     if let Some(head) = &t.head {
@@ -53,26 +81,7 @@ pub fn run(ctx: &Ctx, id: &str) -> Result<i32> {
     if !t.history.is_empty() {
         println!("{}", dim(ctx, "history:"));
         for h in &t.history {
-            let what = match (h.outcome, &h.to) {
-                (Outcome::Shifted, Some(to)) => {
-                    format!(
-                        "shifted {}:{} -> {}:{}",
-                        short(&h.from.blob),
-                        range(h.from.start, h.from.end),
-                        short(&to.blob),
-                        range(to.start, to.end),
-                    )
-                }
-                (Outcome::Anchored, Some(to)) => {
-                    format!("anchored {} -> {}", short(&h.from.blob), short(&to.blob))
-                }
-                (Outcome::Outdated, _) => format!(
-                    "outdated ({})",
-                    h.reason.as_deref().unwrap_or("lines-changed")
-                ),
-                _ => format!("{:?}", h.outcome),
-            };
-            println!("  {} {}", h.ts, what);
+            println!("  {} {}", h.ts, describe_history(h));
         }
     }
     Ok(0)
@@ -113,6 +122,18 @@ fn show_review(ctx: &Ctx, threads: &crate::model::Threads, r: &Review) -> Result
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
     }
+    if ctx.markdown {
+        let others: Vec<&Review> = threads
+            .reviews
+            .iter()
+            .filter(|x| x.agent == r.agent && x.id != r.id)
+            .collect();
+        print!(
+            "{}",
+            crate::markdown::review_md(r, superseded, &associated, &others)
+        );
+        return Ok(0);
+    }
     print!(
         "{}",
         crate::render::review_card(r, superseded, &associated, ctx.color, ctx.lang)
@@ -137,6 +158,26 @@ fn show_review(ctx: &Ctx, threads: &crate::model::Threads, r: &Review) -> Result
         }
     }
     Ok(0)
+}
+
+fn describe_history(h: &crate::model::HistoryItem) -> String {
+    match (h.outcome, &h.to) {
+        (Outcome::Shifted, Some(to)) => format!(
+            "shifted {}:{} -> {}:{}",
+            short(&h.from.blob),
+            range(h.from.start, h.from.end),
+            short(&to.blob),
+            range(to.start, to.end)
+        ),
+        (Outcome::Anchored, Some(to)) => {
+            format!("anchored {} -> {}", short(&h.from.blob), short(&to.blob))
+        }
+        (Outcome::Outdated, _) => format!(
+            "outdated ({})",
+            h.reason.as_deref().unwrap_or("lines-changed")
+        ),
+        _ => format!("{:?}", h.outcome),
+    }
 }
 
 fn range(start: usize, end: usize) -> String {
