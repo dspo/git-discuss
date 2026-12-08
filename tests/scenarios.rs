@@ -1722,3 +1722,54 @@ fn reply_on_outdated_thread_is_a_footnote() {
     assert_eq!(v["threads"][0]["status"], "OPEN");
     assert_eq!(v["threads"][0]["replies"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn merge_gate_against_the_current_worktree_does_not_deadlock() {
+    // Regression: `--source <current branch>` used to take the store lock twice and hang the hook.
+    let repo = TestRepo::new("self-merge");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "sec",
+        "--severity",
+        "blocking",
+        "--body",
+        "x",
+    ]);
+    let branch = repo
+        .git_ok(&["branch", "--show-current"])
+        .trim()
+        .to_string();
+    for source in [branch.as_str(), ".", repo.dir.to_str().unwrap()] {
+        let o = std::thread::spawn({
+            let dir = repo.dir.clone();
+            let source = source.to_string();
+            move || {
+                std::process::Command::new(BIN)
+                    .args(["gate", "--mode", "merge", "--source", &source, "--json"])
+                    .current_dir(&dir)
+                    .env("GIT_DISCUSS_LANG", "en")
+                    .output()
+                    .expect("spawn")
+            }
+        })
+        .join()
+        .expect("thread");
+        // the current worktree does hold a blocking thread, so the gate *reports* it — but it returns
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "{source}: {}{}",
+            stdout(&o),
+            stderr(&o)
+        );
+        assert_eq!(
+            parse_json(&o)["blocking"].as_array().unwrap().len(),
+            1,
+            "{source}"
+        );
+    }
+}

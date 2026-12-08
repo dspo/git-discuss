@@ -106,8 +106,14 @@ fn merge_gate(ctx: &Ctx, source: Option<&str>, strict: bool, quiet: bool) -> Res
 
 fn check_merge_source(ctx: &Ctx, src: &MergeSource, strict: bool, quiet: bool) -> Result<i32> {
     let src_repo = crate::git::Repo::discover_from(&src.worktree.path, None)?;
-    let src_store = Store::open(&src_repo, false)?;
-    let state = load_state(&src_repo, &src_store)?;
+    // `--source` may name the current worktree: never take its lock twice, reuse our own store.
+    let same_repo = same_git_dir(&src_repo.git_dir, &ctx.repo.git_dir);
+    let state = if same_repo {
+        load_state(&ctx.repo, &ctx.store)?
+    } else {
+        let src_store = Store::open(&src_repo, false)?;
+        load_state(&src_repo, &src_store)?
+    };
     let blocked = Blocked {
         threads: gating_threads(&state.threads, None, strict),
         reviews: gating_reviews(&state.threads),
@@ -252,6 +258,12 @@ fn print_json(mode: &str, blocked: &Blocked, source: Option<&MergeSource>) -> Re
     }
     println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(())
+}
+
+fn same_git_dir(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
 }
 
 /// `--source <worktree path | branch name>`.

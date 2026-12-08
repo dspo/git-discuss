@@ -5,6 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::git::Repo;
@@ -35,7 +36,7 @@ impl Store {
                 .write(true)
                 .truncate(false)
                 .open(dir.join(LOCK_FILE))?;
-            f.lock()?;
+            lock_with_timeout(&f, Duration::from_secs(10))?;
             Some(f)
         } else {
             None
@@ -146,6 +147,26 @@ impl Store {
         fs::write(&tmp, content)?;
         fs::rename(&tmp, self.sarif_path())?;
         Ok(true)
+    }
+}
+
+/// `flock` with a deadline: contention (another writer, or — defensively — a second store for the
+/// same git dir inside one process) must surface as an error instead of hanging a git hook.
+fn lock_with_timeout(f: &File, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    return Err(Error::new(
+                        "discuss store is locked by another git-discuss process (waited 10s)",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
 }
 
