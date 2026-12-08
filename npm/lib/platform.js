@@ -24,7 +24,7 @@ function platformKey(platform = process.platform, cpu = process.arch) {
  * Node only reports `glibcVersionRuntime` on glibc builds, so its absence means musl;
  * `GIT_DISCUSS_LIBC=glibc|musl` overrides detection.
  */
-function detectLibc(platform = process.platform, env = process.env, report = process.report) {
+function detectLibc(platform = process.platform, env = process.env, report = process.report, exists = null) {
   if (platform !== 'linux') return 'glibc';
   const forced = String(env.GIT_DISCUSS_LIBC || '').toLowerCase();
   if (forced === 'musl') return 'musl';
@@ -39,9 +39,10 @@ function detectLibc(platform = process.platform, env = process.env, report = pro
   }
   try {
     const fs = require('node:fs');
-    if (fs.existsSync('/etc/alpine-release')) return 'musl';
+    const has = exists || ((p) => fs.existsSync(p));
+    if (has('/etc/alpine-release')) return 'musl';
     const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-    if (arch && fs.existsSync(`/lib/ld-musl-${arch}.so.1`)) return 'musl';
+    if (arch && has(`/lib/ld-musl-${arch}.so.1`)) return 'musl';
   } catch {
     // ignore
   }

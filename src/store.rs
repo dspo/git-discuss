@@ -36,7 +36,7 @@ impl Store {
                 .write(true)
                 .truncate(false)
                 .open(dir.join(LOCK_FILE))?;
-            lock_with_timeout(&f, Duration::from_secs(10))?;
+            lock_with_timeout(&f, lock_timeout())?;
             Some(f)
         } else {
             None
@@ -150,6 +150,18 @@ impl Store {
     }
 }
 
+/// How long to wait for the store lock: `GIT_DISCUSS_LOCK_TIMEOUT_MS` (default 10 s). Hooks
+/// should fail open rather than stall a commit, so tests and hooks can lower this.
+fn lock_timeout() -> Duration {
+    const DEFAULT_MS: u64 = 10_000;
+    let ms = std::env::var("GIT_DISCUSS_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MS);
+    Duration::from_millis(ms)
+}
+
 /// `flock` with a deadline: contention (another writer, or — defensively — a second store for the
 /// same git dir inside one process) must surface as an error instead of hanging a git hook.
 fn lock_with_timeout(f: &File, timeout: Duration) -> Result<()> {
@@ -159,9 +171,10 @@ fn lock_with_timeout(f: &File, timeout: Duration) -> Result<()> {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if start.elapsed() >= timeout {
-                    return Err(Error::new(
-                        "discuss store is locked by another git-discuss process (waited 10s)",
-                    ));
+                    return Err(Error::new(format!(
+                        "discuss store is locked by another git-discuss process (waited {} ms)",
+                        timeout.as_millis()
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }

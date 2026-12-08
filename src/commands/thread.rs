@@ -203,21 +203,61 @@ pub fn reopen(ctx: &Ctx, thread: &str, agent: &str, body: &str) -> Result<i32> {
     }
     let id = t.id.clone();
     // An OUTDATED thread was detached from its lines: re-anchor to the current file when the range still exists.
+    // An OUTDATED thread was detached from its lines: re-anchor to the current file, but only if
+    // the range still exists. Otherwise refuse — a "reopened" message must never mask a no-op
+    // (the next reconcile would push the thread straight back to OUTDATED).
     let reanchor = if t.status == Status::Outdated {
         let path = ctx.repo.abs_path(&t.file);
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let n = lines_of(&String::from_utf8_lossy(&bytes)).len();
-                if t.anchor.end <= n {
-                    let blob = blob_sha1(&bytes);
-                    ctx.store.put_snapshot(&blob, &bytes)?;
-                    Some(Anchor::new(t.anchor.start, t.anchor.end, blob))
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
+        let hint = |ctx: &Ctx| {
+            ctx.lang
+                .t(
+                    "use `git discuss add` at its new location instead",
+                    "请改用 `git discuss add` 在新位置发起",
+                )
+                .to_string()
+        };
+        let bytes = fs::read(&path).map_err(|e| {
+            Error::new(ctx.lang.t(
+                &format!(
+                    "cannot reopen {}: {} no longer exists ({e}); {}",
+                    t.id,
+                    t.file,
+                    hint(ctx)
+                ),
+                &format!(
+                    "无法重开 {}：{} 已不存在（{e}）；{}",
+                    t.id,
+                    t.file,
+                    hint(ctx)
+                ),
+            ))
+        })?;
+        let n = lines_of(&String::from_utf8_lossy(&bytes)).len();
+        if t.anchor.end > n {
+            return Err(Error::new(ctx.lang.t(
+                &format!(
+                    "cannot reopen {}: {} has only {n} line(s) but the anchor was {}:{}-{}; {}",
+                    t.id,
+                    t.file,
+                    t.file,
+                    t.anchor.start,
+                    t.anchor.end,
+                    hint(ctx)
+                ),
+                &format!(
+                    "无法重开 {}：{} 只剩 {n} 行，原锚点为 {}:{}-{}；{}",
+                    t.id,
+                    t.file,
+                    t.file,
+                    t.anchor.start,
+                    t.anchor.end,
+                    hint(ctx)
+                ),
+            )));
         }
+        let blob = blob_sha1(&bytes);
+        ctx.store.put_snapshot(&blob, &bytes)?;
+        Some(Anchor::new(t.anchor.start, t.anchor.end, blob))
     } else {
         None
     };

@@ -40,6 +40,19 @@ pub struct State {
 }
 
 pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> {
+    // Hook path: a tool failure (no repo, locked store, corrupt log) must never break a commit.
+    let is_hook = matches!(cli.command, Command::Hook { .. });
+    let fail_open = |e: crate::error::Error| -> Result<i32> {
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::json!({ "error": e.to_string(), "failed_open": true })
+            );
+        } else {
+            eprintln!("git-discuss: hook failed open: {e}");
+        }
+        Ok(0)
+    };
     let repo = match Repo::discover(cli.git_dir.as_deref()) {
         Ok(r) => r,
         // `init` is the one command that may create a workspace where none exists: without any
@@ -48,6 +61,7 @@ pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> 
             let cwd = std::env::current_dir()?;
             Repo::standalone_at(&cwd)
         }
+        Err(e) if is_hook => return fail_open(e),
         Err(e) => return Err(e),
     };
     let creating = matches!(
@@ -60,7 +74,11 @@ pub fn dispatch(cli: &crate::cli::Cli, lang: &Lang, color: bool) -> Result<i32> 
             | Command::Edit { .. }
             | Command::Review { .. }
     );
-    let store = Store::open(&repo, creating)?;
+    let store = match Store::open(&repo, creating) {
+        Ok(s) => s,
+        Err(e) if is_hook => return fail_open(e),
+        Err(e) => return Err(e),
+    };
     let ctx = Ctx {
         repo,
         store,

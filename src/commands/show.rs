@@ -44,12 +44,11 @@ pub fn run(ctx: &Ctx, thread: &str) -> Result<i32> {
             let what = match (h.outcome, &h.to) {
                 (Outcome::Shifted, Some(to)) => {
                     format!(
-                        "shifted {}:{}-{} -> {}:{}",
+                        "shifted {}:{} -> {}:{}",
                         short(&h.from.blob),
-                        h.from.start,
-                        h.from.end,
+                        range(h.from.start, h.from.end),
                         short(&to.blob),
-                        to.start
+                        range(to.start, to.end),
                     )
                 }
                 (Outcome::Anchored, Some(to)) => {
@@ -76,6 +75,14 @@ fn describe_edit(e: &crate::model::EditRecord) -> String {
         parts.push(format!("severity → {}", s.label()));
     }
     format!("by {}: {}", e.agent, parts.join(", "))
+}
+
+fn range(start: usize, end: usize) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
 }
 
 fn short(blob: &str) -> String {

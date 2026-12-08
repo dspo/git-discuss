@@ -116,8 +116,13 @@ test('extractTar handles GNU long names and pax path records', () => {
 test('musl is detected automatically on Linux (Alpine), overridable via GIT_DISCUSS_LIBC', () => {
   const glibcReport = { getReport: () => ({ header: { glibcVersionRuntime: '2.36' } }) };
   const muslReport = { getReport: () => ({ header: {} }) };
-  assert.equal(platform.detectLibc('linux', {}, glibcReport), 'glibc');
-  assert.equal(platform.detectLibc('linux', {}, muslReport), 'glibc', 'without the alpine/ld-musl probe it stays glibc');
+  const noFiles = () => false;
+  const alpine = (p) => p === '/etc/alpine-release';
+  // the filesystem probe is injected, so the result never depends on the host running the test
+  assert.equal(platform.detectLibc('linux', {}, glibcReport, noFiles), 'glibc');
+  assert.equal(platform.detectLibc('linux', {}, muslReport, noFiles), 'glibc', 'no glibc info, probe misses → glibc');
+  assert.equal(platform.detectLibc('linux', {}, muslReport, alpine), 'musl', 'Alpine probe hit → musl');
+  assert.equal(platform.detectLibc('linux', {}, muslReport, (p) => p.endsWith('ld-musl-x86_64.so.1')), 'glibc', 'arch mismatch → glibc (host arch dependent, only meaningful on x64)');
   assert.equal(platform.detectLibc('linux', { GIT_DISCUSS_LIBC: 'musl' }, glibcReport), 'musl');
   assert.equal(platform.detectLibc('linux', { GIT_DISCUSS_LIBC: 'glibc' }, muslReport), 'glibc');
   assert.equal(platform.detectLibc('darwin', { GIT_DISCUSS_LIBC: 'musl' }), 'glibc', 'non-linux never musl');
@@ -140,7 +145,10 @@ test('candidatePaths prefers GIT_DISCUSS_BINARY, then local bin, then cache', ()
 test('platform companion package name follows the package scope', () => {
   assert.equal(run.platformPackageName('darwin-arm64', '@dspo/git-discuss'), '@dspo/git-discuss-darwin-arm64');
   assert.equal(run.platformPackageName('linux-x64', 'git-discuss'), 'git-discuss-linux-x64');
-  assert.ok(run.candidatePaths({}).some((c) => c.source === '@dspo/git-discuss-darwin-arm64') || true);
+  const key = platform.platformKey();
+  assert.equal(run.platformPackageName(key), `@dspo/git-discuss-${key}`);
+  const sources = run.candidatePaths({}).map((c) => c.source);
+  assert.ok(sources.includes('npm/bin') && sources.includes('cache'), sources.join(', '));
 });
 
 test('downloadBase honours env overrides', () => {

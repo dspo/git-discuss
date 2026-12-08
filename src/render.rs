@@ -53,25 +53,30 @@ impl Renderer {
     ) -> String {
         let mut out = String::new();
         let loc = t.location();
-        let mut title = format!(" {loc} ");
-        title.push_str(&self.paint(
-            &format!("[{}]", t.status.label()),
-            Some(Self::status_color(t.status)),
-        ));
-        title.push_str(&format!(" [{}]", t.severity.label()));
+        // Measure first, paint last: widths are computed on the plain segments, ANSI is added only
+        // when emitting, so a coloured card is exactly as wide as a plain one.
+        let mut title: Vec<(String, Option<&str>)> = vec![
+            (format!(" {loc} "), Some(BOLD)),
+            (
+                format!("[{}]", t.status.label()),
+                Some(Self::status_color(t.status)),
+            ),
+            (format!(" [{}]", t.severity.label()), Some(BOLD)),
+        ];
         if show_id {
-            title.push_str(&format!(" {} ", t.id));
+            title.push((format!(" {} ", t.id), Some(BOLD)));
         }
-        if title.width() > self.inner() {
-            title = format!(" {} ", loc);
-            if title.width() > self.inner() {
-                title = format!(" {} ", truncate(&loc, self.inner().saturating_sub(2)));
-            }
+        if segments_width(&title) > self.inner() {
+            title = vec![(
+                format!(" {} ", truncate(&loc, self.inner().saturating_sub(2))),
+                Some(BOLD),
+            )];
         }
+        let title_width = segments_width(&title);
         out.push_str(&format!(
             "╭─{}{}─╮\n",
-            self.paint(&title, Some(BOLD)),
-            "─".repeat(self.inner().saturating_sub(title.width()))
+            self.paint_segments(&title),
+            "─".repeat(self.inner().saturating_sub(title_width))
         ));
 
         if let Some(lines) = code {
@@ -109,15 +114,21 @@ impl Renderer {
     }
 
     fn content_line(&self, segments: &[(String, Option<&str>)]) -> String {
-        let visible: usize = segments.iter().map(|(s, _)| s.width()).sum();
+        let visible = segments_width(segments);
         let pad = self.inner().saturating_sub(visible);
         let mut line = String::from("│ ");
-        for (text, color) in segments {
-            line.push_str(&self.paint(text, *color));
-        }
+        line.push_str(&self.paint_segments(segments));
         line.push_str(&" ".repeat(pad));
         line.push_str(" │\n");
         line
+    }
+
+    fn paint_segments(&self, segments: &[(String, Option<&str>)]) -> String {
+        let mut out = String::new();
+        for (text, color) in segments {
+            out.push_str(&self.paint(text, *color));
+        }
+        out
     }
 
     fn code_line(
@@ -154,15 +165,14 @@ impl Renderer {
         let head = format!("{bar}🤖 [{}]{note} ", p.agent);
         let head_width = head.width();
         let wrap_width = self.inner().saturating_sub(head_width).max(8);
-        let head = self.paint(&head, Some(BOLD));
         let mut out = String::new();
         if p.body.trim().is_empty() {
-            out.push_str(&self.content_line(&[(head, None)]));
+            out.push_str(&self.content_line(&[(head, Some(BOLD))]));
             return out;
         }
         for (i, para) in wrap_text(&p.body, wrap_width).into_iter().enumerate() {
             if i == 0 {
-                let segs = vec![(head.clone(), kind_color), (para, kind_color)];
+                let segs = vec![(head.clone(), Some(BOLD)), (para, kind_color)];
                 out.push_str(&self.content_line(&segs));
             } else {
                 let indent = " ".repeat(head_width);
@@ -171,6 +181,11 @@ impl Renderer {
         }
         out
     }
+}
+
+/// Visible width of styled segments (ANSI codes never count: segments are unpainted here).
+fn segments_width(segments: &[(String, Option<&str>)]) -> usize {
+    segments.iter().map(|(s, _)| s.width()).sum()
 }
 
 /// Cut `s` to fit `max` display columns, appending `…` when something was removed.
@@ -365,5 +380,98 @@ mod tests {
     #[test]
     fn wrap_handles_long_words() {
         assert_eq!(wrap_text("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+    }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::*;
+    use crate::model::{Anchor, PostKind, Resolution, Severity, Status, Thread};
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    for c in chars.by_ref() {
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    fn thread() -> Thread {
+        Thread {
+            id: "th_01J9X8".into(),
+            file: "src/pay.rs".into(),
+            anchor: Anchor::new(18, 18, "b".repeat(40)),
+            severity: Severity::Blocking,
+            status: Status::Closed,
+            author: "security".into(),
+            body: "禁止硬编码 Stripe 密钥，请改用环境变量读取。这一段足够长，用来验证换行之后续行的宽度也不会因为颜色码而错位。".into(),
+            head: None,
+            resolution: Some(Resolution::Wontfix),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            edited: true,
+            edits: Vec::new(),
+            history: Vec::new(),
+            replies: vec![
+                Post {
+                    id: Some("cm_01J9XB".into()),
+                    agent: "coder".into(),
+                    body: "这是单元测试专用 mock key，生产环境走 config 注入。".into(),
+                    ts: "t".into(),
+                    kind: PostKind::Reply,
+                    note: None,
+                    edited: true,
+                    edits: Vec::new(),
+                },
+                Post {
+                    id: Some("cm_01J9XC".into()),
+                    agent: "security".into(),
+                    body: "确认仅限测试环境，放行。".into(),
+                    ts: "t".into(),
+                    kind: PostKind::Close,
+                    note: Some("wontfix".into()),
+                    edited: false,
+                    edits: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn coloured_card_is_exactly_as_wide_as_the_plain_one() {
+        let t = thread();
+        let code: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
+        let plain = Renderer {
+            width: 80,
+            color: false,
+        }
+        .card(&t, Some(&code), 3, true);
+        let colored = Renderer {
+            width: 80,
+            color: true,
+        }
+        .card(&t, Some(&code), 3, true);
+        assert!(
+            colored.contains("\x1b[1m"),
+            "colour mode must actually paint"
+        );
+        // same text once the escape sequences are removed …
+        assert_eq!(strip_ansi(&colored), plain);
+        // … and every card line is exactly 80 columns in both modes
+        for line in plain.lines().chain(strip_ansi(&colored).lines()) {
+            assert_eq!(line.width(), 80, "{line:?}");
+        }
+        assert!(colored.lines().all(|l| strip_ansi(l).width() == 80));
     }
 }

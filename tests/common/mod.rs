@@ -101,6 +101,21 @@ impl TestRepo {
         self.run(Path::new("git"), args, &self.dir)
     }
 
+    /// Run `git` with extra environment variables (e.g. a short lock timeout for hook tests).
+    pub fn git_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut c = Command::new("git");
+        c.args(args).current_dir(&self.dir);
+        for (k, v) in self.env() {
+            c.env(k, v);
+        }
+        for (k, v) in extra {
+            c.env(k, v);
+        }
+        c.env_remove("GIT_DIR");
+        c.env_remove("GIT_WORK_TREE");
+        c.output().expect("spawn")
+    }
+
     pub fn git_ok(&self, args: &[&str]) -> String {
         let o = self.git(args);
         assert!(

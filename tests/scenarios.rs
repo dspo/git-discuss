@@ -2202,3 +2202,142 @@ fn ignored_and_outside_files_inside_a_git_repo() {
         "secret.env is staged and blocking"
     );
 }
+
+// ───────────────────────────── review rv_5JA2YW: fail-open hook, honest reopen ─────────────────────────────
+
+#[test]
+fn hook_fails_open_while_the_store_is_locked() {
+    let repo = TestRepo::new("lock-fail-open");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    repo.git_ok(&["add", "src/pay.rs"]);
+
+    // Hold the store lock from this process, exactly like a stuck `list` would.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(repo.discuss_dir().join(".lock"))
+        .unwrap();
+    lock.lock().unwrap();
+
+    // The hook must never break a commit because of a tool problem: warn, fail open, exit 0.
+    let started = std::time::Instant::now();
+    let o = {
+        let mut c = std::process::Command::new(BIN);
+        c.args(["hook", "pre-commit"])
+            .current_dir(&repo.dir)
+            .env("GIT_DISCUSS_LOCK_TIMEOUT_MS", "200")
+            .env("GIT_DISCUSS_LANG", "en");
+        c.output().unwrap()
+    };
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "must not stall the commit"
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("failed open") && stderr(&o).contains("locked"),
+        "{}",
+        stderr(&o)
+    );
+
+    // Interactive commands still surface the contention instead of pretending nothing is wrong.
+    let o = {
+        let mut c = std::process::Command::new(BIN);
+        c.args(["list"])
+            .current_dir(&repo.dir)
+            .env("GIT_DISCUSS_LOCK_TIMEOUT_MS", "200")
+            .env("GIT_DISCUSS_LANG", "en");
+        c.output().unwrap()
+    };
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("locked"), "{}", stderr(&o));
+
+    // End to end: `git commit` goes through while the lock is held (the hook inherits the timeout).
+    let commit = repo.git_with_env(
+        &["commit", "-q", "-m", "wip"],
+        &[("GIT_DISCUSS_LOCK_TIMEOUT_MS", "200")],
+    );
+    assert!(commit.status.success(), "{}", both(&commit));
+    assert_eq!(repo.git_ok(&["log", "--oneline"]).lines().count(), 2);
+
+    drop(lock);
+    assert_eq!(
+        repo.gd(&["hook", "pre-commit"]).status.code(),
+        Some(0),
+        "hook works normally once the lock is free"
+    );
+}
+
+#[test]
+fn reopen_refuses_when_the_anchor_no_longer_exists() {
+    let repo = TestRepo::new("reopen-refuse");
+    repo.gd_ok(&["init"]);
+    let text = "l1\nl2\nl3\nl4\nl5\n";
+    repo.write("f.txt", text);
+    let id = id_of(&repo.gd_ok(&["add", "f.txt:4-5", "--agent", "sec", "--body", "range"]));
+
+    // The anchored lines disappear: OUTDATED, and `reopen` must not pretend to revive it.
+    repo.write("f.txt", "l1\nl2\nl3\n");
+    assert_eq!(
+        repo.json(&["list", "--all"])["threads"][0]["status"],
+        "OUTDATED"
+    );
+    let o = repo.gd(&["reopen", &id, "--agent", "human"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = stderr(&o);
+    assert!(
+        err.contains("only 3 line(s)") && err.contains("4-5") && err.contains("git discuss add"),
+        "{err}"
+    );
+    assert_eq!(
+        repo.json(&["list", "--all"])["threads"][0]["status"],
+        "OUTDATED",
+        "no state change"
+    );
+    assert!(
+        !repo.events().iter().any(|e| e["type"] == "reopen"),
+        "no reopen event was written"
+    );
+
+    std::fs::remove_file(repo.dir.join("f.txt")).unwrap();
+    let o = repo.gd(&["reopen", &id, "--agent", "human"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("no longer exists"), "{}", stderr(&o));
+
+    // Once the range exists again the reopen is real: OPEN and re-anchored on the current file.
+    repo.write("f.txt", text);
+    repo.gd_ok(&[
+        "reopen",
+        &id,
+        "--agent",
+        "human",
+        "--body",
+        "lines are back",
+    ]);
+    let v = repo.json(&["list"]);
+    assert_eq!(v["threads"][0]["status"], "OPEN");
+    assert_eq!(v["threads"][0]["location"], "f.txt:4-5");
+}
+
+#[test]
+fn show_history_prints_the_full_shifted_range() {
+    let repo = TestRepo::new("history-range");
+    repo.gd_ok(&["init"]);
+    repo.write("f.txt", "a\nb\nc\nd\n");
+    let id = id_of(&repo.gd_ok(&["add", "f.txt:2-3", "--agent", "sec", "--body", "range"]));
+    repo.write("f.txt", "x\ny\na\nb\nc\nd\n");
+    let show = repo.gd_ok(&["show", &id]);
+    assert!(
+        show.contains("shifted ") && show.contains(":2-3 -> ") && show.contains(":4-5"),
+        "{show}"
+    );
+    let id2 = id_of(&repo.gd_ok(&["add", "f.txt:4", "--agent", "sec", "--body", "single"]));
+    repo.write("f.txt", "z\nx\ny\na\nb\nc\nd\n");
+    let show = repo.gd_ok(&["show", &id2]);
+    assert!(
+        show.contains("shifted ") && show.contains(":4 -> ") && show.contains(":5 "),
+        "{show}"
+    );
+}
