@@ -128,9 +128,8 @@ fn show_review(ctx: &Ctx, threads: &crate::model::Threads, r: &Review) -> Result
             "{}",
             dim(
                 ctx,
-                &ctx.lang
-                    .t("other reviews by this agent:", "该 Agent 的其他评审：")
-                    .to_string()
+                ctx.lang
+                    .t("other reviews by this agent:", "该 Agent 的其他评审："),
             )
         );
         for x in others {

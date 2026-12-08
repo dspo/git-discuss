@@ -118,7 +118,7 @@ git discuss gate --mode merge --source ../wt-auth
 | `git discuss close <thread_id> --agent <name> [--resolution resolved\|wontfix] [--body "..."]` | 关闭，默认 `resolved` |
 | `git discuss reopen <thread_id> --agent <name> [--body "..."]` | 重开；若线程已 OUTDATED，会按当前文件内容重新锚定 |
 | `git discuss list [--all] [--file <path>] [--awaiting-reply-from <agent>] [--json]` | 默认仅 OPEN，按文件 + 行号排序；有评审结论时顶部展示表态墙。`--awaiting-reply-from` 只看「该 Agent 参与且别人最后发言」的线程 |
-| `git discuss show <thread_id> [--json]` | 3 行上下文 + 全部楼层 + 对账历史（含 `history` 数组） |
+| `git discuss show <thread_id\|review_id> [--json]` | 线程：3 行上下文 + 全部楼层 + 对账历史 + 修订轨迹。评审（`rv_…`）：完整总评、关联线程及其当前状态、是否已被更新的结论取代、该 Agent 的其他评审 |
 | `git discuss gate --mode commit [--strict] [--json]` | 暂存区文件上的 OPEN `blocking` 线程（独立工作区没有暂存区：统计全部），或任一 Agent 最新「决定性」结论为 `request-changes` → 退出码 1；`--strict` 连 warning/nitpick 一起拦 |
 | `git discuss gate --mode merge [--source <worktree\|branch>] [--strict] [--json]` | 待合并分支所在 worktree 的 OPEN `blocking` 线程 / `request-changes` 结论 → 退出码 1。默认从 `MERGE_HEAD` / 自动合并树识别来源 |
 | `git discuss reconcile` | 立即对账并打印统计（anchored / shifted / outdated） |
