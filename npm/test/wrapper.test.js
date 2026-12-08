@@ -113,6 +113,18 @@ test('extractTar handles GNU long names and pax path records', () => {
   assert.equal(entries[0].data.toString(), '#!/bin/sh\necho pax\n');
 });
 
+test('musl is detected automatically on Linux (Alpine), overridable via GIT_DISCUSS_LIBC', () => {
+  const glibcReport = { getReport: () => ({ header: { glibcVersionRuntime: '2.36' } }) };
+  const muslReport = { getReport: () => ({ header: {} }) };
+  assert.equal(platform.detectLibc('linux', {}, glibcReport), 'glibc');
+  assert.equal(platform.detectLibc('linux', {}, muslReport), 'glibc', 'without the alpine/ld-musl probe it stays glibc');
+  assert.equal(platform.detectLibc('linux', { GIT_DISCUSS_LIBC: 'musl' }, glibcReport), 'musl');
+  assert.equal(platform.detectLibc('linux', { GIT_DISCUSS_LIBC: 'glibc' }, muslReport), 'glibc');
+  assert.equal(platform.detectLibc('darwin', { GIT_DISCUSS_LIBC: 'musl' }), 'glibc', 'non-linux never musl');
+  assert.equal(platform.targetTriple('linux', 'x64', { GIT_DISCUSS_LIBC: 'musl' }), 'x86_64-unknown-linux-musl');
+  assert.equal(platform.targetTriple('linux', 'arm64', { GIT_DISCUSS_LIBC: 'musl' }), 'aarch64-unknown-linux-musl');
+});
+
 test('candidatePaths prefers GIT_DISCUSS_BINARY, then local bin, then cache', () => {
   const env = { GIT_DISCUSS_BINARY: '/custom/gd', GIT_DISCUSS_CACHE_DIR: '/cache/root' };
   const cands = run.candidatePaths(env);

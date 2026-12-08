@@ -19,6 +19,35 @@ function platformKey(platform = process.platform, cpu = process.arch) {
   return `${platform}-${cpu}`;
 }
 
+/**
+ * Which libc a Linux userland runs: `musl` (Alpine, Void, busybox images) or `glibc`.
+ * Node only reports `glibcVersionRuntime` on glibc builds, so its absence means musl;
+ * `GIT_DISCUSS_LIBC=glibc|musl` overrides detection.
+ */
+function detectLibc(platform = process.platform, env = process.env, report = process.report) {
+  if (platform !== 'linux') return 'glibc';
+  const forced = String(env.GIT_DISCUSS_LIBC || '').toLowerCase();
+  if (forced === 'musl') return 'musl';
+  if (forced === 'glibc' || forced === 'gnu') return 'glibc';
+  try {
+    if (report && typeof report.getReport === 'function') {
+      const header = report.getReport().header || {};
+      if (header.glibcVersionRuntime) return 'glibc';
+    }
+  } catch {
+    // fall through to the filesystem probe
+  }
+  try {
+    const fs = require('node:fs');
+    if (fs.existsSync('/etc/alpine-release')) return 'musl';
+    const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+    if (arch && fs.existsSync(`/lib/ld-musl-${arch}.so.1`)) return 'musl';
+  } catch {
+    // ignore
+  }
+  return 'glibc';
+}
+
 function targetTriple(platform = process.platform, cpu = process.arch, env = process.env) {
   const key = platformKey(platform, cpu);
   const triple = TARGETS[key];
@@ -27,7 +56,7 @@ function targetTriple(platform = process.platform, cpu = process.arch, env = pro
       `git-discuss: unsupported platform "${key}" (supported: ${Object.keys(TARGETS).join(', ')})`,
     );
   }
-  if (triple.endsWith('-gnu') && String(env.GIT_DISCUSS_LIBC || '').toLowerCase() === 'musl') {
+  if (triple.endsWith('-gnu') && detectLibc(platform, env) === 'musl') {
     return triple.replace(/-gnu$/, '-musl');
   }
   return triple;
@@ -37,4 +66,4 @@ function binaryName(platform = process.platform) {
   return platform === 'win32' ? 'git-discuss.exe' : 'git-discuss';
 }
 
-module.exports = { TARGETS, platformKey, targetTriple, binaryName };
+module.exports = { TARGETS, platformKey, targetTriple, binaryName, detectLibc };
