@@ -108,7 +108,7 @@ git discuss gate --mode merge --source ../wt-auth
 | `git discuss init` | 安装钩子（见下文）；创建 `<git-dir>/discuss/` |
 | `git discuss uninstall` | 移除钩子中由本工具管理的块；变空的钩子文件会被删除 |
 | `git discuss add <file>:<start>[-<end>] --agent <name> [--severity blocking\|warning\|nitpick] --body "<text>"` | 发起线程。`--body-file <path\|->` 可从文件 / stdin 读。`severity` 默认 `warning` |
-| `git discuss reply <thread_id> --agent <name> --body "<text>"` | 回复（楼层 +1），分配评论 id `cm_…`。OUTDATED 线程需先 `reopen` |
+| `git discuss reply <thread_id> --agent <name> --body "<text>"` | 回复（楼层 +1），分配评论 id `cm_…`。回复 OUTDATED 线程只会作为脚注保留（状态不变、不阻塞），要续谈请 `reopen` |
 | `git discuss edit <thread_id\|comment_id> --agent <name> [--severity …] [--body "<text>"] [--force]` | 原地修订正文 / severity；追加 `edit` 事件，读取时折叠并标 `edited: true`，修订轨迹保留在 `edits`。默认仅作者可改，`--force` 代改 |
 | `git discuss review --agent <name> --verdict <approve\|approve-with-comments\|request-changes\|comment> --summary "<text>" [--thread <id>]` | 发表评审结论 + 总评；自动关联该 Agent 的 OPEN 线程。`request-changes` 阻塞 commit / merge，直到同一 Agent 重新给出 `approve` / `approve-with-comments` |
 | `git discuss status [--json]` | 评审看板：Sign-off Matrix、门禁状态（blocking 线程 + request-changes）、OPEN 线程 |

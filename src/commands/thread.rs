@@ -126,12 +126,8 @@ pub fn reply(ctx: &Ctx, thread: &str, agent: &str, body: &str) -> Result<i32> {
     }
     let state = load_state(&ctx.repo, &ctx.store)?;
     let t = state.threads.find(thread)?;
-    if t.status == Status::Outdated {
-        return Err(Error::new(format!(
-            "thread {} is OUTDATED (its lines changed); `git discuss reopen {}` to continue it",
-            t.id, t.id
-        )));
-    }
+    // Replying to an OUTDATED thread is allowed: the note is kept as a footnote and the
+    // thread stays OUTDATED (it never re-blocks the gate). Use `reopen` to revive it.
     let id = t.id.clone();
     let floor = t.post_count() + 2;
     let comment = new_id("cm_", |c| state.threads.id_exists(c));
@@ -280,6 +276,15 @@ fn finish(
         }
     };
     println!("{msg}");
+    if verb == "reply" && t.status == Status::Outdated {
+        println!(
+            "{}",
+            ctx.lang.t(
+                "ℹ thread is OUTDATED: the reply is kept as a footnote and does not reopen it.",
+                "ℹ 该线程已 OUTDATED：回复仅作为脚注保留，不会重新打开或阻塞门禁。",
+            )
+        );
+    }
     Ok(0)
 }
 

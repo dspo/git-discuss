@@ -1652,3 +1652,73 @@ fn list_awaiting_reply_from_filters_whose_turn_it_is() {
         .contains("src/pay.rs:4"));
     let _ = id_q2;
 }
+
+#[test]
+fn reply_on_outdated_thread_is_a_footnote() {
+    let repo = TestRepo::new("outdated-reply");
+    repo.gd_ok(&["init"]);
+    repo.write("src/pay.rs", PAY_RS);
+    let id = id_of(&repo.gd_ok(&[
+        "add",
+        "src/pay.rs:4",
+        "--agent",
+        "security",
+        "--severity",
+        "blocking",
+        "--body",
+        "hardcoded key",
+    ]));
+    // the coder fixes the code first …
+    repo.write(
+        "src/pay.rs",
+        &PAY_RS.replace(
+            "let key = \"sk_test_mock_key_for_local_ut\";",
+            "let key = std::env::var(\"KEY\").unwrap();",
+        ),
+    );
+    // … and then explains: allowed, but the thread stays OUTDATED and never re-blocks
+    let out = repo.gd_ok(&[
+        "reply",
+        &id,
+        "--agent",
+        "coder",
+        "--body",
+        "已改用环境变量读取",
+    ]);
+    assert!(
+        out.contains("OUTDATED") && out.contains("footnote"),
+        "{out}"
+    );
+    let v = repo.json(&["list", "--all"]);
+    assert_eq!(v["threads"][0]["status"], "OUTDATED");
+    assert_eq!(v["threads"][0]["replies"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        repo.json(&["list"])["total"],
+        0,
+        "still hidden from the open list"
+    );
+    repo.git_ok(&["add", "src/pay.rs"]);
+    assert_eq!(
+        repo.gd(&["gate", "--mode", "commit"]).status.code(),
+        Some(0)
+    );
+    // closing an OUTDATED thread is still a no-op error
+    assert_eq!(
+        repo.gd(&["close", &id, "--agent", "security"])
+            .status
+            .code(),
+        Some(2)
+    );
+    // reopening revives it with the footnote intact
+    repo.gd_ok(&[
+        "reopen",
+        &id,
+        "--agent",
+        "security",
+        "--body",
+        "one more check",
+    ]);
+    let v = repo.json(&["list"]);
+    assert_eq!(v["threads"][0]["status"], "OPEN");
+    assert_eq!(v["threads"][0]["replies"].as_array().unwrap().len(), 2);
+}
