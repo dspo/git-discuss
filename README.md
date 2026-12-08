@@ -74,18 +74,28 @@ git discuss reply th_3M2NTD --agent coder --body "这是单元测试专用 mock 
 git discuss close th_3M2NTD --agent security --resolution wontfix --body "确认仅限测试环境，放行。"
 git discuss reopen th_3M2NTD --agent human --body "再讨论一下"
 
-# 3. 查看
-git discuss list            # 仅 OPEN；卡片渲染，带代码行
-git discuss list --all      # 含 CLOSED / OUTDATED
-git discuss list --json     # 供 Agent 读取
-git discuss show th_3M2NTD  # 单条线程 + 上下文 + 对账历史
+# 2b. 修订自己的发言（楼中楼回复用 comment id）
+git discuss edit th_3M2NTD --agent security --severity warning --body "修正：仅在未配置 TLS 时有风险，降级为 warning。"
+git discuss edit cm_01J9XB --agent coder --body "补充：见 config.rs"
 
-# 4. 门禁（通常由钩子自动触发）
+# 3. 评审结论（Verdict + 总评；request-changes 会拦截 commit / merge）
+git discuss review --agent security --verdict request-changes --summary "整体支付流程清晰，但存在硬编码密钥（th_3M2NTD）等安全隐患，修复后请通知我复审。"
+git discuss review --agent architect --verdict approve --summary "模块解耦合理，接口定义符合领域规范，LGTM！"
+
+# 4. 查看
+git discuss status          # 表态墙（Sign-off Matrix）+ 门禁状态 + 行内讨论
+git discuss list            # 仅 OPEN；有评审时顶部同样展示表态墙；卡片带代码行
+git discuss list --all      # 含 CLOSED / OUTDATED
+git discuss list --awaiting-reply-from security   # 轮到 security 回复的线程
+git discuss list --json     # 供 Agent 读取
+git discuss show th_3M2NTD  # 单条线程 + 上下文 + 对账历史 + 修订轨迹
+
+# 5. 门禁（通常由钩子自动触发）
 git discuss gate --mode commit
 git discuss gate --mode merge --source ../wt-auth
 ```
 
-对于 Agent 编排器，推荐流程：**评审 Agent** `add --severity blocking` → **编码 Agent** 读 `list --json`，要么改代码（线程自动 `OUTDATED`），要么 `reply` 解释后由评审方 `close` → 门禁自然放行。
+对于 Agent 编排器，推荐流程：**评审 Agent** `add --severity blocking` + `review --verdict request-changes` → **编码 Agent** 读 `list --json`，要么改代码（线程自动 `OUTDATED`），要么 `reply` 解释后由评审方 `close` → 评审 Agent 复审后 `review --verdict approve` → 两道门禁都放行。
 
 ---
 
@@ -98,18 +108,38 @@ git discuss gate --mode merge --source ../wt-auth
 | `git discuss init` | 安装钩子（见下文）；创建 `<git-dir>/discuss/` |
 | `git discuss uninstall` | 移除钩子中由本工具管理的块；变空的钩子文件会被删除 |
 | `git discuss add <file>:<start>[-<end>] --agent <name> [--severity blocking\|warning\|nitpick] --body "<text>"` | 发起线程。`--body-file <path\|->` 可从文件 / stdin 读。`severity` 默认 `warning` |
-| `git discuss reply <thread_id> --agent <name> --body "<text>"` | 回复（楼层 +1）。OUTDATED 线程需先 `reopen` |
+| `git discuss reply <thread_id> --agent <name> --body "<text>"` | 回复（楼层 +1），分配评论 id `cm_…`。OUTDATED 线程需先 `reopen` |
+| `git discuss edit <thread_id\|comment_id> --agent <name> [--severity …] [--body "<text>"] [--force]` | 原地修订正文 / severity；追加 `edit` 事件，读取时折叠并标 `edited: true`，修订轨迹保留在 `edits`。默认仅作者可改，`--force` 代改 |
+| `git discuss review --agent <name> --verdict <approve\|approve-with-comments\|request-changes\|comment> --summary "<text>" [--thread <id>]` | 发表评审结论 + 总评；自动关联该 Agent 的 OPEN 线程。`request-changes` 阻塞 commit / merge，直到同一 Agent 重新给出 `approve` / `approve-with-comments` |
+| `git discuss status [--json]` | 评审看板：Sign-off Matrix、门禁状态（blocking 线程 + request-changes）、OPEN 线程 |
 | `git discuss close <thread_id> --agent <name> [--resolution resolved\|wontfix] [--body "..."]` | 关闭，默认 `resolved` |
 | `git discuss reopen <thread_id> --agent <name> [--body "..."]` | 重开；若线程已 OUTDATED，会按当前文件内容重新锚定 |
-| `git discuss list [--all] [--file <path>] [--json]` | 默认仅 OPEN，按文件 + 行号排序 |
+| `git discuss list [--all] [--file <path>] [--awaiting-reply-from <agent>] [--json]` | 默认仅 OPEN，按文件 + 行号排序；有评审结论时顶部展示表态墙。`--awaiting-reply-from` 只看「该 Agent 参与且别人最后发言」的线程 |
 | `git discuss show <thread_id> [--json]` | 3 行上下文 + 全部楼层 + 对账历史（含 `history` 数组） |
-| `git discuss gate --mode commit [--strict] [--json]` | 暂存区文件上的 OPEN `blocking` 线程 → 退出码 1；`--strict` 连 warning/nitpick 一起拦 |
-| `git discuss gate --mode merge [--source <worktree\|branch>] [--strict] [--json]` | 待合并分支所在 worktree 的 OPEN `blocking` 线程 → 退出码 1。默认从 `MERGE_HEAD` / 自动合并树识别来源 |
+| `git discuss gate --mode commit [--strict] [--json]` | 暂存区文件上的 OPEN `blocking` 线程，或任一 Agent 最新「决定性」结论为 `request-changes` → 退出码 1；`--strict` 连 warning/nitpick 一起拦 |
+| `git discuss gate --mode merge [--source <worktree\|branch>] [--strict] [--json]` | 待合并分支所在 worktree 的 OPEN `blocking` 线程 / `request-changes` 结论 → 退出码 1。默认从 `MERGE_HEAD` / 自动合并树识别来源 |
 | `git discuss reconcile` | 立即对账并打印统计（anchored / shifted / outdated） |
 | `git discuss sarif [--json]` | SARIF 预览路径 / 文档 |
 | `git discuss hook <pre-commit\|post-commit\|pre-merge-commit>` | 钩子内部入口 |
 
-线程 id 支持**唯一前缀**匹配（`th_3M2N` → `th_3M2NTD`）。
+线程 id（`th_…`）与评论 id（`cm_…`）都支持**唯一前缀**匹配（`th_3M2N` → `th_3M2NTD`）。
+
+```
+$ git discuss status
+=== Review Summary (Worktree: wt-pay) ===
+✅ [architect]  APPROVED               "模块解耦合理，接口定义符合领域规范，LGTM！"
+❌ [security]   REQUEST_CHANGES        "存在硬编码密钥隐患，修复后请通知我复审。"
+💬 [perf-bot]   APPROVE_WITH_COMMENTS  "整体性能达标，有 2 处小优化建议。"
+
+⛔ Gate: BLOCKED — 1 blocking thread(s), 1 agent(s) requesting changes
+
+=== Inline Threads (1 Open) ===
+╭─ src/pay.rs:18 [OPEN] [blocking] th_01J9X8 ──────────────────────────────────╮
+│ 18 │ > let key = "sk_test_mock_key_for_local_ut";                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 🤖 [security] (edited) 禁止硬编码 Stripe 密钥，请改用环境变量读取。          │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
 
 ### `list --json` 形状
 
@@ -126,16 +156,23 @@ git discuss gate --mode merge --source ../wt-auth
       "resolution": null,
       "author": "security",
       "body": "禁止硬编码 Stripe 密钥，请改用环境变量读取。",
+      "edited": true,
+      "edits": [{ "ts": "…", "agent": "security", "body": "…", "severity": "warning" }],
       "blob": "3b18e512…", "head": "9f1c0a…",
       "created_at": "2026-12-08T04:20:08.368Z", "updated_at": "…",
-      "replies": [{ "agent": "coder", "body": "…", "ts": "…", "kind": "reply", "note": null }]
+      "replies": [{ "id": "cm_01J9XB", "agent": "coder", "body": "…", "ts": "…", "kind": "reply", "note": null, "edited": false, "edits": [] }]
     }
   ],
+  "reviews": [
+    { "id": "rv_01J9XC", "agent": "security", "verdict": "request-changes", "verdict_label": "REQUEST_CHANGES",
+      "summary": "…", "ts": "…", "threads": ["th_3M2NTD"] }
+  ],
+  "worktree": "wt-pay",
   "total": 1, "open": 1
 }
 ```
 
-`gate --json`：`{"mode":"commit","ok":false,"blocking":[…同上…]}`。
+`gate --json`：`{"mode":"commit","ok":false,"blocking":[…线程…],"blocking_reviews":[…评审…]}`；`status --json`：`{ worktree, gate: { ok, blocking_threads, blocking_reviews }, reviews, threads, open }`。
 
 ---
 
@@ -161,8 +198,12 @@ git discuss gate --mode merge --source ../wt-auth
 {"type":"add","seq":1,"ts":"…","thread":"th_01J9X8","agent":"security","file":"src/pay.rs","start":18,"end":18,"severity":"blocking","body":"…","blob":"…","head":"…"}
 {"type":"reply","seq":2,"ts":"…","thread":"th_01J9X8","agent":"coder","body":"…"}
 {"type":"reconcile","seq":3,"ts":"…","thread":"th_54HM9G","outcome":"shifted","from":{"start":9,"end":9,"blob":"548db15…"},"to":{"start":14,"end":14,"blob":"cd26cbd…"}}
-{"type":"close","seq":4,"ts":"…","thread":"th_01J9X8","agent":"security","resolution":"wontfix","body":"…"}
+{"type":"edit","seq":4,"ts":"…","thread":"th_01J9X8","target":"th_01J9X8","agent":"security","body":"修正：…","severity":"warning"}
+{"type":"close","seq":5,"ts":"…","thread":"th_01J9X8","agent":"security","resolution":"wontfix","body":"…"}
+{"type":"review","seq":6,"ts":"…","id":"rv_01J9XC","agent":"security","verdict":"request-changes","summary":"…","threads":["th_01J9X8"]}
 ```
+
+`edit` 永不改写历史行：`target` 指向线程 id 或评论 id（`cm_…`），回放时用最新一次 `edit` 的 `body` / `severity` 覆盖目标消息并标记 `edited: true`，每一次修订都保留在目标的 `edits` 轨迹里。
 
 ### 锚定：基于 Blob Hash 的双模锚定
 
@@ -189,6 +230,15 @@ git discuss gate --mode merge --source ../wt-auth
 - **CLOSED**：多方达成一致，由 Agent 或人类手动关闭（附 `resolved` / `wontfix`）。
 - **OUTDATED**：系统检测到被批注的行已被修改 / 删除，自动失效；默认不出现在 `list` 中，也不阻塞门禁。
 
+评审结论（Review）是独立于线程的第二层状态，按 **每个 Agent 最新一条「决定性」结论** 计算：
+
+| Verdict | 含义 | 门禁 |
+| --- | --- | --- |
+| `approve` | 批准通过 | 放行 |
+| `approve-with-comments` | 附带 nitpick / warning 建议，整体可合并 | 放行 |
+| `request-changes` | 要求修改 | **拦截** commit / merge，直到同一 Agent 重新给出 approve / approve-with-comments |
+| `comment` | 阶段性记录 / 中立总结 | 不改变门禁状态（不会解除已有的 request-changes，也不会覆盖表态墙上的决定性结论） |
+
 ### 懒对账（Lazy Reconcile）
 
 每次 `list` / `show` / `gate` / `reply` / `close` / post-commit 钩子都会：
@@ -205,9 +255,9 @@ git discuss gate --mode merge --source ../wt-auth
 
 | 钩子 | 行为 |
 | --- | --- |
-| `pre-commit` | `gate --mode commit`：`git diff --cached --name-only` 的文件上的 OPEN `blocking` 线程 → 拦截（退出 1）并渲染卡片；若此时存在 `MERGE_HEAD`（解决冲突后 `git commit` 收尾合并），同时执行合并门禁 |
+| `pre-commit` | `gate --mode commit`：暂存文件上的 OPEN `blocking` 线程 **或** 任一 Agent 最新决定性结论为 `request-changes` → 拦截（退出 1），渲染卡片与表态并给出解除命令；若此时存在 `MERGE_HEAD`（解决冲突后 `git commit` 收尾合并），同时执行合并门禁 |
 | `post-commit` | 对账 + 刷新 SARIF（安静） |
-| `pre-merge-commit` | `gate --mode merge`：定位待合并来源所在的 worktree，其 OPEN `blocking` 线程 → 拦截 |
+| `pre-merge-commit` | `gate --mode merge`：定位待合并来源所在的 worktree，其 OPEN `blocking` 线程或 `request-changes` 结论 → 拦截 |
 
 细节与取舍：
 
@@ -288,7 +338,9 @@ scripts/               # copy-binary · sync-version · build-release
 - **场景 1** Commit Gate：untracked 文件批注 → 钩子拦截 → 辩论 → close 放行；改代码自动 OUTDATED 放行；仅 blocking 拦截；只看暂存文件
 - **场景 2** 行号漂移：插入 5 行后 `50 → 55` 保持 OPEN；重写目标行 → OUTDATED；删除 / 范围内部分编辑 / 文件删除
 - **场景 3** Worktree：隔离、commit 互不干扰、`pre-merge-commit` 合并卡点（含 `git commit` 收尾路径）、`worktree remove` 后记录销毁
-- **场景 4** SARIF：level / region / codeFlows 随状态变化
+- **场景 4** SARIF：level / region / codeFlows 随状态变化，`(edited)` 标记进入 hover markdown
+- **edit**：正文 + severity 修订折叠、门禁即时反映、审计轨迹、评论 id 编辑、作者校验与 `--force`
+- **review**：request-changes 拦截 → 关闭线程不解锁 → comment 不改变状态 → 重新 approve 放行；合并门禁同样拦截；表态墙渲染、`--awaiting-reply-from`
 - 钩子幂等与保留既有钩子、`git discuss` 子命令调用、`GIT_DISCUSS_SKIP`、16 进程并发 `add`
 
 ---
@@ -298,6 +350,7 @@ scripts/               # copy-binary · sync-version · build-release
 - 只支持文本文件（非 UTF-8 以 lossy 方式 diff，blob 哈希仍基于原始字节）。
 - 合并来源识别依赖 `git merge-tree --write-tree`（git ≥ 2.38）；更老的 git 仅在 `MERGE_HEAD` 存在时生效。
 - `events.jsonl` 只追加，暂无压缩；大型长期仓库可后续加入快照式 compaction。
+- 评审结论本身不可 `edit`（改结论请重新 `review`），这是刻意的：结论变化本身就是要被审计的事件。
 - 计划中：`--markdown` 导出、`prepare-commit-msg` 自动把 unresolved 线程写入提交信息、VS Code 扩展（直接读取 `list --json`）、`@git-discuss/<os>-<cpu>` 平台包发布。
 
 ## License
