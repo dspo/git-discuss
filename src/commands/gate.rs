@@ -161,8 +161,9 @@ fn blocked_msg(ctx: &Ctx, verb: &str, n_threads: usize, n_reviews: usize, scope:
         ));
     }
     let sep = ctx.lang.t(" and ", "，");
+    let bang = ctx.lang.t("!", "！");
     format!(
-        "{zh_verb} Blocked: {}!",
+        "{zh_verb} Blocked: {}{bang}",
         ctx.lang.t(&parts_en.join(sep), &parts_zh.join(sep))
     )
 }
@@ -198,9 +199,6 @@ fn report(
             r.verdict.label(),
             r.summary.replace('\n', " ")
         );
-    }
-    if !blocked.reviews.is_empty() && !blocked.threads.is_empty() {
-        println!();
     }
     for t in &blocked.threads {
         println!();
